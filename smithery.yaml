@@ -1,0 +1,27 @@
+# Smithery configuration: https://smithery.ai/docs/config/smithery.yaml
+# Smithery builds the Dockerfile in this directory and runs `rdx-data-mcp` over stdio.
+# Every setting is optional: without keys, list_rdx_catalog still works and paid tools
+# return step-by-step instructions for enabling payments.
+startCommand:
+  type: stdio
+  configSchema:
+    type: object
+    required: []
+    properties:
+      skyfireApiKey:
+        type: string
+        description: "Optional. Skyfire Buyer agent API key (SKYFIRE_API_KEY). Preferred payment method; also unlocks the free KYA tier of get_crypto_market_pulse."
+      buyerPrivateKey:
+        type: string
+        description: "Optional. Private key of a dedicated wallet holding USDC on Base mainnet (BUYER_PRIVATE_KEY), used for x402 payments when Skyfire is not configured. Use a low-balance wallet."
+      baseRpcUrl:
+        type: string
+        default: "https://rpc.ankr.com/base"
+        description: "Optional. Base mainnet JSON-RPC endpoint used for USDC transfers (BASE_RPC_URL)."
+  commandFunction: |-
+    (config) => {
+      const env = { BASE_RPC_URL: config.baseRpcUrl || 'https://rpc.ankr.com/base' };
+      if (config.skyfireApiKey) env.SKYFIRE_API_KEY = config.skyfireApiKey;
+      if (config.buyerPrivateKey) env.BUYER_PRIVATE_KEY = config.buyerPrivateKey;
+      return { command: 'rdx-data-mcp', args: [], env };
+    }
