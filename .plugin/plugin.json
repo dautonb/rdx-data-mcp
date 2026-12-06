@@ -1,0 +1,9 @@
+{
+  "name": "rdx-data-mcp",
+  "version": "2.1.1",
+  "description": "Pay-per-call crypto, macro FX, security and web data for AI agents via Skyfire or Base USDC.",
+  "homepage": "https://rdxdata.xyz",
+  "repository": "https://github.com/dautonb/rdx-data-mcp",
+  "license": "MIT",
+  "keywords": ["mcp", "crypto-data", "x402", "skyfire", "usdc", "ai-agents"]
+}
