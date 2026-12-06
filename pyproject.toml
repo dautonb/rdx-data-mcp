@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "rdx-data-mcp"
-version = "2.1.0"
+version = "2.1.1"
 description = "MCP server giving AI agents pay-per-call access to the RDX Data Network (rdxdata.xyz), settled via Skyfire or Base USDC (x402)."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -45,6 +45,7 @@ dev = ["pytest>=8.0"]
 
 [project.urls]
 Homepage = "https://rdxdata.xyz"
+Repository = "https://github.com/dautonb/rdx-data-mcp"
 
 [project.scripts]
 rdx-data-mcp = "rdx_data_mcp.server:main"
@@ -53,7 +54,7 @@ rdx-data-mcp = "rdx_data_mcp.server:main"
 packages = ["src/rdx_data_mcp"]
 
 [tool.hatch.build.targets.sdist]
-include = ["src", "tests", "README.md", "LICENSE", "smithery.yaml", "Dockerfile"]
+include = ["src", "tests", "README.md", "LICENSE", "smithery.yaml", "Dockerfile", "server.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

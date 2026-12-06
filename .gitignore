@@ -10,3 +10,6 @@ dist/
 .mypy_cache/
 .env
 .env.*
+# mcp-publisher binary and its saved login tokens
+mcp-publisher*
+.mcpregistry_*

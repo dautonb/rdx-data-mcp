@@ -2,6 +2,7 @@
 
 import asyncio
 import inspect
+import json
 import re
 from pathlib import Path
 
@@ -466,7 +467,27 @@ def test_every_docstring_states_cost_freshness_and_inputs():
 def test_package_version_matches_pyproject():
     pyproject = Path(__file__).resolve().parents[1] / "pyproject.toml"
     match = re.search(r'^version = "([^"]+)"', pyproject.read_text(), re.MULTILINE)
-    assert match and match.group(1) == __version__ == "2.1.0"
+    assert match and match.group(1) == __version__ == "2.1.1"
+
+
+def test_registry_metadata_matches_the_package():
+    root = Path(__file__).resolve().parents[1]
+    meta = json.loads((root / "server.json").read_text())
+    readme = (root / "README.md").read_text()
+    package = meta["packages"][0]
+
+    assert meta["name"] == "io.github.dautonb/rdx-data-mcp"
+    assert f"mcp-name: {meta['name']}" in readme  # the Registry checks this marker on PyPI
+    assert len(meta["description"]) <= 100  # Registry limit
+    assert (package["registryType"], package["identifier"]) == ("pypi", "rdx-data-mcp")
+    assert package["transport"] == {"type": "stdio"}
+    assert meta["version"] == package["version"] == __version__
+    assert {var["name"] for var in package["environmentVariables"]} == {
+        "SKYFIRE_API_KEY",
+        "BUYER_PRIVATE_KEY",
+        "BASE_RPC_URL",
+    }
+    assert all(var["isRequired"] is False for var in package["environmentVariables"])
 
 
 def test_new_services_have_the_expected_endpoints_and_prices():

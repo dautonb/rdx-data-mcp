@@ -1,0 +1,44 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.dautonb/rdx-data-mcp",
+  "title": "RDX Data Network",
+  "description": "Pay-per-call crypto, macro FX, security and web data for AI agents via Skyfire or Base USDC.",
+  "repository": {
+    "url": "https://github.com/dautonb/rdx-data-mcp",
+    "source": "github"
+  },
+  "version": "2.1.1",
+  "packages": [
+    {
+      "registryType": "pypi",
+      "identifier": "rdx-data-mcp",
+      "version": "2.1.1",
+      "transport": {
+        "type": "stdio"
+      },
+      "environmentVariables": [
+        {
+          "name": "SKYFIRE_API_KEY",
+          "description": "Skyfire Buyer agent API key. Preferred payment method; also enables free KYA previews.",
+          "isRequired": false,
+          "format": "string",
+          "isSecret": true
+        },
+        {
+          "name": "BUYER_PRIVATE_KEY",
+          "description": "Private key of a dedicated wallet holding USDC on Base mainnet, used for x402 payments when Skyfire is not configured.",
+          "isRequired": false,
+          "format": "string",
+          "isSecret": true
+        },
+        {
+          "name": "BASE_RPC_URL",
+          "description": "Base mainnet JSON-RPC endpoint (defaults to https://rpc.ankr.com/base).",
+          "isRequired": false,
+          "format": "string",
+          "isSecret": false
+        }
+      ]
+    }
+  ]
+}

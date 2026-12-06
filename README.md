@@ -1,5 +1,7 @@
 # rdx-data-mcp
 
+<!-- mcp-name: io.github.dautonb/rdx-data-mcp -->
+
 An [MCP](https://modelcontextprotocol.io) server that gives autonomous AI agents (Claude Code, Claude Desktop, Cursor, Windsurf, OpenAI Agents) one tool gateway to the **RDX Data Network** at [rdxdata.xyz](https://rdxdata.xyz): live crypto and macro data, Web3 security, web utilities, commodities and travel.
 
 Agents discover the tools for free, then pay per call (from **$0.001 to $0.10 USDC**) with no human in the loop. Payment is settled under the hood through either rail:
@@ -10,7 +12,11 @@ Agents discover the tools for free, then pay per call (from **$0.001 to $0.10 US
 > **25 paid tools across 23 `*.rdxdata.xyz` services, plus 1 free discovery tool** (`list_rdx_catalog`).
 > Two services expose two tools each: `sandbox` (math + quant) and `macro-fx` (FX rates + conversion).
 
-## What's new in 2.1.0
+## What's new
+
+**2.1.1**: adds the MCP Registry ownership marker and `server.json` (no code changes).
+
+**2.1.0**:
 
 - **`macro-fx.rdxdata.xyz`**: `get_global_fx_and_macro_rates` and `convert_fiat_currency_pair` (the RDX Global FX & Macro Oracle).
 - **`doc-parse.rdxdata.xyz`**: `parse_remote_pdf_document`.
@@ -270,7 +276,15 @@ tests/         payment-flow and tool-mapping tests (no network needed)
 python -m build && twine check dist/* && twine upload dist/*
 ```
 
-Smithery reads `smithery.yaml` and the `Dockerfile` from the repository root. Glama.ai and mcp.so index the public repository.
+The official MCP Registry name is `io.github.dautonb/rdx-data-mcp` (metadata in `server.json`). After the matching version is live on PyPI:
+
+```bash
+mcp-publisher validate
+mcp-publisher login github
+mcp-publisher publish
+```
+
+The `Dockerfile` also lets container-based directories such as Glama.ai build and start the server over stdio.
 
 ## License
 
