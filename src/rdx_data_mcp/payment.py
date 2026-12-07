@@ -1,14 +1,18 @@
 """Dual-protocol autonomous payment client for the RDX Data Network.
 
-Priority 1 - Skyfire: when ``SKYFIRE_API_KEY`` is set, a Skyfire token is minted
-and sent to the RDX service in the ``kyapay-token`` header.
+Primary rail - x402 on Base mainnet: the endpoint is called without credentials.
+On HTTP 402 the invoice is decoded (Base64 ``Payment-Required`` header, or JSON
+body). With ``BUYER_PRIVATE_KEY`` set, an ERC-20 USDC ``transfer`` is sent on Base
+(chain id 8453) and the same request is retried with
+``X-402-Payment-Receipt: <tx hash>``.
 
-Priority 2 - x402 on Base mainnet: if Skyfire is not configured, or the seller
-answers 401/402, the endpoint is called without credentials. On HTTP 402 the
-invoice is decoded (Base64 ``Payment-Required`` header, or JSON body). With
-``BUYER_PRIVATE_KEY`` set, an ERC-20 USDC ``transfer`` is sent on Base (chain
-id 8453) and the same request is retried with ``X-402-Payment-Receipt: <tx hash>``.
-Without it, a structured guide describing how to enable payments is returned.
+Secondary rail - Skyfire: a token is minted with ``SKYFIRE_API_KEY`` and sent in
+the ``kyapay-token`` header. It is used (a) as the only rail when no wallet key is
+set, (b) first when the token is a free ``kya`` identity token (nothing to pay), and
+(c) as a fallback when x402 failed *before* any transaction was broadcast. It is
+never used after a transfer was sent or may have been sent, so a call is never
+paid twice. With neither rail usable, a structured guide describing how to enable
+payments is returned.
 
 Safety rails for an autonomous wallet: only https://*.rdxdata.xyz is ever paid,
 only USDC on Base mainnet is ever sent, and no single payment may exceed
@@ -133,9 +137,13 @@ def _money(value: Decimal) -> str:
 
 def payment_status() -> dict[str, Any]:
     """Which payment rails are configured (never reveals secrets)."""
+    skyfire = bool(_env("SKYFIRE_API_KEY"))
+    wallet = bool(_env("BUYER_PRIVATE_KEY"))
     return {
-        "skyfire_configured": bool(_env("SKYFIRE_API_KEY")),
-        "x402_base_usdc_configured": bool(_env("BUYER_PRIVATE_KEY")),
+        "skyfire_configured": skyfire,
+        "x402_base_usdc_configured": wallet,
+        "primary_rail": "x402" if wallet else ("skyfire" if skyfire else None),
+        "fallback_rail": "skyfire" if (wallet and skyfire) else None,
         "max_payment_usdc_per_call": _money(_max_payment_usdc()),
     }
 
@@ -241,11 +249,13 @@ async def call_rdx_endpoint(
     price_usdc: Decimal | float | str | None = None,
     skyfire_token_type: str | None = None,
 ) -> dict:
-    """Call an RDX endpoint, paying automatically via Skyfire or x402 (Base USDC).
+    """Call an RDX endpoint, paying automatically via x402 (Base USDC) or Skyfire.
 
-    ``price_usdc`` sizes the Skyfire token; ``skyfire_token_type`` selects
-    ``kya`` (free preview), ``pay`` or ``kya-pay`` (default). Always returns a
-    dict: the endpoint's JSON on success, or ``{"error": ..., "message": ...}``.
+    x402 is the primary rail and Skyfire the secondary one (see the module
+    docstring). ``price_usdc`` sizes the Skyfire token; ``skyfire_token_type``
+    selects ``kya`` (free preview), ``pay`` or ``kya-pay`` (default). Always
+    returns a dict: the endpoint's JSON on success, or
+    ``{"error": ..., "message": ...}``.
     """
     method = (method or "GET").upper()
     if method not in {"GET", "POST"}:
@@ -262,14 +272,7 @@ async def call_rdx_endpoint(
 
     try:
         async with _make_client() as client:
-            skyfire_note: str | None = None
-            if _env("SKYFIRE_API_KEY"):
-                result, skyfire_note = await _try_skyfire(
-                    client, request, price_usdc, skyfire_token_type
-                )
-                if result is not None:
-                    return result
-            return await _pay_with_x402(client, request, skyfire_note)
+            return await _route_payment(client, request, price_usdc, skyfire_token_type)
     except PaymentError as exc:
         return exc.to_dict()
     except httpx.TimeoutException:
@@ -285,7 +288,64 @@ async def call_rdx_endpoint(
 
 
 # --------------------------------------------------------------------------
-# Priority 1: Skyfire
+# Rail selection
+# --------------------------------------------------------------------------
+
+# x402 failures that happen before any transaction can have been broadcast, so
+# falling back to Skyfire can never lead to paying the same call twice. Deliberately
+# excluded: "transaction_failed" (a timeout while sending may still have broadcast the
+# transfer) and "amount_exceeds_cap" (the user's spending limit must not be bypassed).
+_X402_NOTHING_SENT = frozenset(
+    {
+        "unsupported_network",
+        "unsupported_asset",
+        "invoice_unreadable",
+        "web3_not_installed",
+        "rpc_unavailable",
+        "invalid_private_key",
+        "insufficient_usdc_balance",
+        "insufficient_eth_for_gas",
+        "transaction_build_failed",
+    }
+)
+
+
+async def _route_payment(
+    client: httpx.AsyncClient,
+    request: _Request,
+    price_usdc: Any,
+    skyfire_token_type: str | None,
+) -> dict:
+    """x402 first when a wallet key is set; Skyfire is the secondary rail."""
+    skyfire_ready = bool(_env("SKYFIRE_API_KEY"))
+    wallet_ready = bool(_env("BUYER_PRIVATE_KEY"))
+    # A Skyfire "kya" token only identifies the agent and costs nothing, so it is
+    # tried before spending on-chain.
+    free_identity_token = skyfire_ready and _resolve_token_type(skyfire_token_type) == "kya"
+
+    if wallet_ready and not free_identity_token:
+        try:
+            return await _pay_with_x402(client, request, None)
+        except PaymentError as exc:
+            if not skyfire_ready or exc.code not in _X402_NOTHING_SENT:
+                raise
+            logger.info("x402 unavailable (%s); trying Skyfire", exc.code)
+            result, note = await _try_skyfire(client, request, price_usdc, skyfire_token_type)
+            if result is not None:
+                return result
+            exc.extra["skyfire_fallback"] = note
+            raise
+
+    note: str | None = None
+    if skyfire_ready:
+        result, note = await _try_skyfire(client, request, price_usdc, skyfire_token_type)
+        if result is not None:
+            return result
+    return await _pay_with_x402(client, request, note)
+
+
+# --------------------------------------------------------------------------
+# Secondary rail: Skyfire
 # --------------------------------------------------------------------------
 
 
@@ -389,7 +449,7 @@ async def _try_skyfire(
     price_usdc: Any,
     requested_token_type: str | None,
 ) -> tuple[dict | None, str | None]:
-    """Return ``(result, note)``. ``result`` is None when x402 should be tried next."""
+    """Return ``(result, note)``. ``result`` is None when Skyfire could not complete the call."""
     api_key = _env("SKYFIRE_API_KEY")
     assert api_key is not None
     token_type = _resolve_token_type(requested_token_type)
@@ -411,7 +471,7 @@ async def _try_skyfire(
 
 
 # --------------------------------------------------------------------------
-# Priority 2: x402 (Base mainnet USDC)
+# Primary rail: x402 (Base mainnet USDC)
 # --------------------------------------------------------------------------
 
 
@@ -631,16 +691,8 @@ def _setup_guide(invoice: Invoice | None, skyfire_note: str | None) -> dict[str,
         ),
         "invoice": invoice.to_dict() if invoice else None,
         "how_to_pay": {
-            "option_1_skyfire": {
-                "steps": [
-                    "Create a Skyfire account at https://skyfire.xyz and a Buyer agent.",
-                    "Fund the Buyer agent's wallet with USDC (docs: https://docs.skyfire.xyz).",
-                    "Copy the Buyer agent API key into SKYFIRE_API_KEY.",
-                    "get_crypto_market_pulse is free with a Skyfire KYA token.",
-                ],
-                "env": {"SKYFIRE_API_KEY": "<your Skyfire Buyer agent API key>"},
-            },
-            "option_2_base_usdc_wallet": {
+            "option_1_base_usdc_wallet": {
+                "note": "Primary rail (x402).",
                 "steps": [
                     "Create a dedicated wallet used only for this agent; never reuse a main wallet.",
                     f"Fund it with USDC on Base mainnet (contract {BASE_USDC_ADDRESS}) "
@@ -653,6 +705,16 @@ def _setup_guide(invoice: Invoice | None, skyfire_note: str | None) -> dict[str,
                     "BUYER_PRIVATE_KEY": "0x<private key of the dedicated wallet>",
                     "BASE_RPC_URL": "optional, defaults to https://rpc.ankr.com/base",
                 },
+            },
+            "option_2_skyfire": {
+                "note": "Secondary rail: used when no wallet is set, or when the wallet cannot pay.",
+                "steps": [
+                    "Create a Skyfire account at https://skyfire.xyz and a Buyer agent.",
+                    "Fund the Buyer agent's wallet with USDC (docs: https://docs.skyfire.xyz).",
+                    "Copy the Buyer agent API key into SKYFIRE_API_KEY.",
+                    "get_crypto_market_pulse is free with a Skyfire KYA token.",
+                ],
+                "env": {"SKYFIRE_API_KEY": "<your Skyfire Buyer agent API key>"},
             },
         },
     }

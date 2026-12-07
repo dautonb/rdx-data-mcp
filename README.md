@@ -6,13 +6,15 @@ An [MCP](https://modelcontextprotocol.io) server that gives autonomous AI agents
 
 Agents discover the tools for free, then pay per call (from **$0.001 to $0.10 USDC**) with no human in the loop. Payment is settled under the hood through either rail:
 
-- **Skyfire**: set `SKYFIRE_API_KEY`. Supports `kya` (free preview), `pay` and `kya-pay` tokens.
-- **Coinbase x402 v2 / AgentCash**: set `BUYER_PRIVATE_KEY`. Pays in USDC on Base mainnet.
+- **Coinbase x402 v2 / AgentCash (primary)**: set `BUYER_PRIVATE_KEY`. Pays in USDC on Base mainnet.
+- **Skyfire (secondary)**: set `SKYFIRE_API_KEY`. Supports `kya` (free preview), `pay` and `kya-pay` tokens. Used when no wallet is set, or when the wallet cannot pay.
 
 > **25 paid tools across 23 `*.rdxdata.xyz` services, plus 1 free discovery tool** (`list_rdx_catalog`).
 > Two services expose two tools each: `sandbox` (math + quant) and `macro-fx` (FX rates + conversion).
 
 ## What's new
+
+**2.2.0**: payment priority changed. **x402 on Base is now the primary rail and Skyfire the secondary one** (it was the other way round). With both keys set, calls are paid on-chain; Skyfire is used only if x402 fails before any transaction is sent (empty wallet, no gas, unsupported invoice, no RPC), never after a transfer was sent, so a call is never paid twice. A free Skyfire `kya` token is still tried first because it costs nothing. Setup guides and `payment_status` now list the wallet first.
 
 **2.1.1**: adds the MCP Registry ownership marker and `server.json` (no code changes).
 
@@ -147,6 +149,26 @@ Add to `~/.codeium/windsurf/mcp_config.json`:
 }
 ```
 
+### Cline
+
+In Cline, open the **MCP Servers** panel, choose **Configure MCP Servers** (this opens `cline_mcp_settings.json`)
+and add the server below. It needs [uv](https://docs.astral.sh/uv/) installed. Leave `env` out to try the free
+`list_rdx_catalog` tool first; paid tools then return setup instructions instead of data.
+
+```json
+{
+  "mcpServers": {
+    "rdx-data": {
+      "command": "uvx",
+      "args": ["rdx-data-mcp"],
+      "env": {
+        "SKYFIRE_API_KEY": "your_skyfire_buyer_agent_api_key"
+      }
+    }
+  }
+}
+```
+
 ### pip install (any client)
 
 ```json
@@ -174,6 +196,13 @@ async with MCPServerStdio(
     agent = Agent(name="Analyst", instructions="Use RDX tools for live data.", mcp_servers=[rdx])
 ```
 
+### Open Plugins hosts (Grok Build and others)
+
+The repository root is also an [Open Plugins](https://open-plugins.com) plugin: `.plugin/plugin.json` holds the
+metadata and `.mcp.json` declares the server (`uvx rdx-data-mcp`, so [uv](https://docs.astral.sh/uv/) must be installed).
+Neither file contains secrets. To enable paid calls, add `SKYFIRE_API_KEY` and/or `BUYER_PRIVATE_KEY` to the
+server's `env` in your host's settings, as in the examples above.
+
 ## Pricing
 
 Every call is priced in USDC. There is no subscription.
@@ -192,33 +221,33 @@ Every call is priced in USDC. There is no subscription.
 
 ### Free `kya` preview tier
 
-A Skyfire `kya` (identity-only) token costs nothing. `get_crypto_market_pulse` always uses one. Several other services also return a free preview or sample to `kya` tokens (for example FX majors on `macro-fx`, a PDF preview on `doc-parse`, a two-chain sample on `gas`). By default the server requests full paid results with a `kya-pay` token; set `RDX_SKYFIRE_TOKEN_TYPE=kya` to request previews on every call instead.
+A Skyfire `kya` (identity-only) token costs nothing, so it is tried before any on-chain payment, even when `BUYER_PRIVATE_KEY` is set. `get_crypto_market_pulse` always uses one. Several other services also return a free preview or sample to `kya` tokens (for example FX majors on `macro-fx`, a PDF preview on `doc-parse`, a two-chain sample on `gas`). By default the server requests full paid results with a `kya-pay` token; set `RDX_SKYFIRE_TOKEN_TYPE=kya` to request previews on every call instead.
 
 ## Funding a payment method
 
-### Option A: Skyfire (recommended)
-
-1. Create an account at [skyfire.xyz](https://skyfire.xyz) and a **Buyer agent** (docs: [docs.skyfire.xyz](https://docs.skyfire.xyz)).
-2. Fund the Buyer agent's wallet with USDC.
-3. Copy the Buyer agent API key into `SKYFIRE_API_KEY`.
-
-The server asks Skyfire for a token sized to the call price and sends it to the RDX service in the `kyapay-token` header.
-
-Skyfire tokens for services listed in the Skyfire Directory need the seller's service ID unless your Skyfire account belongs to an organization. Provide IDs with `RDX_SKYFIRE_SERVICE_IDS`, a JSON map keyed by sub-domain, for example `{"pulse": "<service-id>", "macro-fx": "<service-id>", "doc-parse": "<service-id>"}`. If Skyfire fails for any reason, the server falls back to x402 when `BUYER_PRIVATE_KEY` is set.
-
-### Option B: Base USDC wallet (x402 / AgentCash)
+### Option A: Base USDC wallet (x402 / AgentCash), primary
 
 1. Create a **dedicated wallet** for the agent. Never reuse a main wallet.
 2. Send it USDC on **Base mainnet** (contract `0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913`) plus a few cents of ETH on Base for gas. Most exchanges that support Base withdrawals work.
 3. Put the wallet's private key in `BUYER_PRIVATE_KEY`.
 
+### Option B: Skyfire, secondary
+
+1. Create an account at [skyfire.xyz](https://skyfire.xyz) and a **Buyer agent** (docs: [docs.skyfire.xyz](https://docs.skyfire.xyz)).
+2. Fund the Buyer agent's wallet with USDC.
+3. Copy the Buyer agent API key into `SKYFIRE_API_KEY`.
+
+The server asks Skyfire for a token sized to the call price and sends it to the RDX service in the `kyapay-token` header. Skyfire is used when no wallet key is set, for free `kya` tokens, and as a fallback when the wallet cannot pay.
+
+Skyfire tokens for services listed in the Skyfire Directory need the seller's service ID unless your Skyfire account belongs to an organization. Provide IDs with `RDX_SKYFIRE_SERVICE_IDS`, a JSON map keyed by sub-domain, for example `{"pulse": "<service-id>", "macro-fx": "<service-id>", "doc-parse": "<service-id>"}`.
+
 ## How payment works
 
-1. Skyfire first: if `SKYFIRE_API_KEY` is set, a token is created and the request is sent with `kyapay-token`.
-2. If Skyfire is not configured, or the service answers 401/402, the request is sent unauthenticated.
-3. On HTTP 402 the invoice (`asset`, `payTo`, `amount`) is decoded from the Base64 `Payment-Required` header, or from the JSON body.
-4. No `BUYER_PRIVATE_KEY`: the tool returns a structured `payment_required` result with the decoded invoice and exact setup steps.
-5. With `BUYER_PRIVATE_KEY`: an ERC-20 USDC `transfer` is sent on Base (chain id 8453), the server waits 6 seconds, then retries the identical request with `X-402-Payment-Receipt: <tx hash>`.
+1. The request is sent without credentials. If the service answers HTTP 402, the invoice (`asset`, `payTo`, `amount`) is decoded from the Base64 `Payment-Required` header, or from the JSON body.
+2. With `BUYER_PRIVATE_KEY` (primary rail): an ERC-20 USDC `transfer` is sent on Base (chain id 8453), the server waits 6 seconds, then retries the identical request with `X-402-Payment-Receipt: <tx hash>`.
+3. If x402 fails **before any transaction is sent** (empty wallet, no gas, unsupported network or asset, unreadable invoice, no RPC) and `SKYFIRE_API_KEY` is set, a Skyfire token is used instead. Skyfire is never tried after a transfer was sent or may have been sent, and never to get around the spending cap.
+4. Without `BUYER_PRIVATE_KEY`, Skyfire is used directly. A free `kya` token (for example for `get_crypto_market_pulse`) is tried first even when a wallet is set, because it costs nothing.
+5. With neither rail usable, the tool returns a structured `payment_required` result with the decoded invoice and exact setup steps, wallet first.
 
 Every request times out after 25 seconds. Successful results include an `_rdx_payment` field showing the protocol used and, for x402, the transaction hash. If a payment is sent but the service has not accepted the receipt yet, the tool says so and an identical retry re-submits the saved receipt instead of paying again.
 
@@ -239,8 +268,8 @@ Use a wallet that holds only what you are willing to spend.
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `SKYFIRE_API_KEY` | unset | Skyfire Buyer agent API key (payment rail 1) |
-| `BUYER_PRIVATE_KEY` | unset | Hex private key of a Base wallet holding USDC (payment rail 2) |
+| `SKYFIRE_API_KEY` | unset | Skyfire Buyer agent API key (secondary payment rail) |
+| `BUYER_PRIVATE_KEY` | unset | Hex private key of a Base wallet holding USDC (primary payment rail) |
 | `BASE_RPC_URL` | `https://rpc.ankr.com/base` | Base mainnet RPC. `https://mainnet.base.org` is used as a fallback |
 | `RDX_MAX_PAYMENT_USDC` | `0.25` | Per-call payment cap |
 | `RDX_SKYFIRE_TOKEN_TYPE` | auto | Force `kya`, `pay` or `kya-pay` for every call |

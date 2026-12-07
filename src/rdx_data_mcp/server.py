@@ -1,7 +1,7 @@
 """RDX Data Network MCP server: one free catalog tool plus 25 pay-per-call data tools.
 
 Every paid tool is a thin, validated wrapper around ``call_rdx_endpoint`` which
-settles the micro-payment under the hood (Skyfire first, then x402 on Base).
+settles the micro-payment under the hood (x402 on Base first, with Skyfire as the secondary rail).
 """
 
 import logging

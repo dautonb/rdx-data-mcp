@@ -467,7 +467,7 @@ def test_every_docstring_states_cost_freshness_and_inputs():
 def test_package_version_matches_pyproject():
     pyproject = Path(__file__).resolve().parents[1] / "pyproject.toml"
     match = re.search(r'^version = "([^"]+)"', pyproject.read_text(), re.MULTILINE)
-    assert match and match.group(1) == __version__ == "2.1.1"
+    assert match and match.group(1) == __version__ == "2.2.0"
 
 
 def test_registry_metadata_matches_the_package():
@@ -488,6 +488,29 @@ def test_registry_metadata_matches_the_package():
         "BASE_RPC_URL",
     }
     assert all(var["isRequired"] is False for var in package["environmentVariables"])
+
+
+def test_open_plugin_files_match_the_package():
+    root = Path(__file__).resolve().parents[1]
+    mcp_config = json.loads((root / ".mcp.json").read_text())
+    manifest = json.loads((root / ".plugin" / "plugin.json").read_text())
+    pyproject = (root / "pyproject.toml").read_text()
+
+    # .mcp.json: top-level mcpServers, launching the published PyPI package, and no secrets
+    assert list(mcp_config) == ["mcpServers"]
+    server = mcp_config["mcpServers"]["rdx-data"]
+    assert (server["command"], server["args"]) == ("uvx", ["rdx-data-mcp"])
+    assert "env" not in server  # a literal "${VAR}" would be read as a real key by hosts that do not expand it
+
+    # .plugin/plugin.json: Open Plugins spec name rules and metadata that mirrors the package
+    assert re.fullmatch(r"[a-z0-9]([a-z0-9.-]*[a-z0-9])?", manifest["name"])
+    assert "--" not in manifest["name"] and ".." not in manifest["name"]
+    assert 1 <= len(manifest["name"]) <= 64
+    assert manifest["name"] == "rdx-data-mcp"
+    assert manifest["version"] == __version__
+    assert manifest["repository"] == "https://github.com/dautonb/rdx-data-mcp"
+    assert manifest["license"] == "MIT"
+    assert f'name = "{manifest["name"]}"' in pyproject
 
 
 def test_new_services_have_the_expected_endpoints_and_prices():

@@ -78,7 +78,7 @@ def install_transfer(monkeypatch, tx_hash=TX):
 
 
 # --------------------------------------------------------------------------
-# Skyfire (priority 1)
+# Skyfire (secondary rail)
 # --------------------------------------------------------------------------
 
 
@@ -161,7 +161,7 @@ def test_skyfire_rejection_by_seller_falls_back(monkeypatch):
 
 
 # --------------------------------------------------------------------------
-# x402 (priority 2)
+# x402 (primary rail)
 # --------------------------------------------------------------------------
 
 
@@ -173,8 +173,8 @@ def test_guide_without_any_keys_decodes_base64_header(monkeypatch):
     assert result["invoice"]["amount_usdc"] == "0.05"
     assert result["invoice"]["pay_to"] == PAY_TO
     assert result["invoice"]["network"] == "base"
-    assert "SKYFIRE_API_KEY" in result["how_to_pay"]["option_1_skyfire"]["env"]
-    assert "BUYER_PRIVATE_KEY" in result["how_to_pay"]["option_2_base_usdc_wallet"]["env"]
+    assert "BUYER_PRIVATE_KEY" in result["how_to_pay"]["option_1_base_usdc_wallet"]["env"]
+    assert "SKYFIRE_API_KEY" in result["how_to_pay"]["option_2_skyfire"]["env"]
 
 
 def test_json_body_invoice_fallback_with_v1_field_names(monkeypatch):
@@ -334,6 +334,204 @@ def test_receipt_not_accepted_never_pays_twice(monkeypatch):
     assert resumed["_rdx_payment"]["reused_receipt"] is True
     assert len(transfers) == 1
     assert payment._pending_receipts == {}
+
+
+# --------------------------------------------------------------------------
+# Rail priority: x402 first, Skyfire second
+# --------------------------------------------------------------------------
+
+
+def set_both_keys(monkeypatch):
+    monkeypatch.setenv("SKYFIRE_API_KEY", "sk-test")
+    monkeypatch.setenv("BUYER_PRIVATE_KEY", "0x" + "22" * 32)
+
+
+def install_failing_transfer(monkeypatch, code):
+    calls = []
+
+    async def fake_transfer(private_key, invoice):
+        calls.append(invoice)
+        raise payment.PaymentError(code, f"simulated {code}")
+
+    monkeypatch.setattr(payment, "_send_usdc_transfer", fake_transfer)
+    return calls
+
+
+def test_x402_is_used_first_when_both_rails_are_configured(monkeypatch):
+    set_both_keys(monkeypatch)
+    transfers = install_transfer(monkeypatch)
+    skyfire_hits = []
+
+    def handler(request):
+        if request.url.host == "api.skyfire.xyz":
+            skyfire_hits.append(request)
+            return httpx.Response(200, json={"token": "jwt"})
+        if request.headers.get("X-402-Payment-Receipt") == TX:
+            return httpx.Response(200, json={"ok": True})
+        return invoice_response()
+
+    install(monkeypatch, handler)
+    result = run(payment.call_rdx_endpoint(URL, price_usdc="0.01"))
+
+    assert result["_rdx_payment"]["protocol"] == "x402"
+    assert len(transfers) == 1
+    assert skyfire_hits == []
+
+
+def test_skyfire_is_the_fallback_when_the_wallet_cannot_pay(monkeypatch):
+    set_both_keys(monkeypatch)
+    transfers = install_failing_transfer(monkeypatch, "insufficient_usdc_balance")
+    seen = {}
+
+    def handler(request):
+        if request.url.host == "api.skyfire.xyz":
+            return httpx.Response(200, json={"token": "jwt-fallback"})
+        seen["kyapay"] = request.headers.get("kyapay-token")
+        if seen["kyapay"]:
+            return httpx.Response(200, json={"ok": True})
+        return invoice_response()
+
+    install(monkeypatch, handler)
+    result = run(payment.call_rdx_endpoint(URL, price_usdc="0.01"))
+
+    assert result["ok"] is True
+    assert result["_rdx_payment"]["protocol"] == "skyfire"
+    assert seen["kyapay"] == "jwt-fallback"
+    assert len(transfers) == 1  # attempted once and failed before anything was sent
+
+
+def test_unsupported_invoice_falls_back_to_skyfire(monkeypatch):
+    set_both_keys(monkeypatch)
+    transfers = install_transfer(monkeypatch)
+
+    def handler(request):
+        if request.url.host == "api.skyfire.xyz":
+            return httpx.Response(200, json={"token": "jwt"})
+        if request.headers.get("kyapay-token"):
+            return httpx.Response(200, json={"ok": True})
+        return invoice_response(network="base-sepolia")
+
+    install(monkeypatch, handler)
+    result = run(payment.call_rdx_endpoint(URL, price_usdc="0.01"))
+
+    assert result["_rdx_payment"]["protocol"] == "skyfire"
+    assert transfers == []
+
+
+def test_both_rails_failing_reports_the_x402_error_with_the_skyfire_note(monkeypatch):
+    set_both_keys(monkeypatch)
+    install_failing_transfer(monkeypatch, "insufficient_eth_for_gas")
+
+    def handler(request):
+        if request.url.host == "api.skyfire.xyz":
+            return httpx.Response(401, json={"message": "bad key"})
+        return invoice_response()
+
+    install(monkeypatch, handler)
+    result = run(payment.call_rdx_endpoint(URL, price_usdc="0.01"))
+
+    assert result["error"] == "insufficient_eth_for_gas"
+    assert "skyfire_token_error" in result["skyfire_fallback"]
+
+
+def test_no_skyfire_fallback_after_a_payment_was_sent(monkeypatch):
+    set_both_keys(monkeypatch)
+    transfers = install_transfer(monkeypatch)
+    skyfire_hits = []
+
+    def handler(request):
+        if request.url.host == "api.skyfire.xyz":
+            skyfire_hits.append(request)
+            return httpx.Response(200, json={"token": "jwt"})
+        return invoice_response()  # the seller never accepts the receipt
+
+    install(monkeypatch, handler)
+    result = run(payment.call_rdx_endpoint(URL, price_usdc="0.01"))
+
+    assert result["error"] == "payment_sent_but_not_accepted"
+    assert len(transfers) == 1
+    assert skyfire_hits == []
+
+
+def test_no_skyfire_fallback_when_a_send_may_have_been_broadcast(monkeypatch):
+    set_both_keys(monkeypatch)
+    install_failing_transfer(monkeypatch, "transaction_failed")
+    skyfire_hits = []
+
+    def handler(request):
+        if request.url.host == "api.skyfire.xyz":
+            skyfire_hits.append(request)
+            return httpx.Response(200, json={"token": "jwt"})
+        return invoice_response()
+
+    install(monkeypatch, handler)
+    result = run(payment.call_rdx_endpoint(URL, price_usdc="0.01"))
+
+    assert result["error"] == "transaction_failed"
+    assert skyfire_hits == []
+
+
+def test_spending_cap_is_not_bypassed_through_skyfire(monkeypatch):
+    set_both_keys(monkeypatch)
+    transfers = install_transfer(monkeypatch)
+    skyfire_hits = []
+
+    def handler(request):
+        if request.url.host == "api.skyfire.xyz":
+            skyfire_hits.append(request)
+            return httpx.Response(200, json={"token": "jwt"})
+        return invoice_response(amount="300000")
+
+    install(monkeypatch, handler)
+    result = run(payment.call_rdx_endpoint(URL, price_usdc="0.30"))
+
+    assert result["error"] == "amount_exceeds_cap"
+    assert transfers == []
+    assert skyfire_hits == []
+
+
+def test_free_kya_token_is_tried_before_spending_on_chain(monkeypatch):
+    set_both_keys(monkeypatch)
+    transfers = install_transfer(monkeypatch)
+
+    def handler(request):
+        if request.url.host == "api.skyfire.xyz":
+            return httpx.Response(200, json={"token": "jwt-kya"})
+        return httpx.Response(200, json={"btc": 100000})
+
+    install(monkeypatch, handler)
+    result = run(payment.call_rdx_endpoint(URL, price_usdc="0.001", skyfire_token_type="kya"))
+
+    assert result["_rdx_payment"] == {"protocol": "skyfire", "token_type": "kya"}
+    assert transfers == []
+
+
+def test_rejected_kya_token_falls_through_to_the_wallet(monkeypatch):
+    set_both_keys(monkeypatch)
+    transfers = install_transfer(monkeypatch)
+
+    def handler(request):
+        if request.url.host == "api.skyfire.xyz":
+            return httpx.Response(200, json={"token": "jwt-kya"})
+        if request.headers.get("X-402-Payment-Receipt") == TX:
+            return httpx.Response(200, json={"ok": True})
+        return invoice_response()
+
+    install(monkeypatch, handler)
+    result = run(payment.call_rdx_endpoint(URL, price_usdc="0.01", skyfire_token_type="kya"))
+
+    assert result["_rdx_payment"]["protocol"] == "x402"
+    assert len(transfers) == 1
+
+
+def test_payment_status_reports_the_rail_order(monkeypatch):
+    assert payment.payment_status()["primary_rail"] is None
+    monkeypatch.setenv("SKYFIRE_API_KEY", "sk")
+    status = payment.payment_status()
+    assert (status["primary_rail"], status["fallback_rail"]) == ("skyfire", None)
+    monkeypatch.setenv("BUYER_PRIVATE_KEY", "0x" + "33" * 32)
+    status = payment.payment_status()
+    assert (status["primary_rail"], status["fallback_rail"]) == ("x402", "skyfire")
 
 
 # --------------------------------------------------------------------------
