@@ -14,7 +14,9 @@ Agents discover the tools for free, then pay per call (from **$0.001 to $0.10 US
 
 ## What's new
 
-**2.2.0**: payment priority changed. **x402 on Base is now the primary rail and Skyfire the secondary one** (it was the other way round). With both keys set, calls are paid on-chain; Skyfire is used only if x402 fails before any transaction is sent (empty wallet, no gas, unsupported invoice, no RPC), never after a transfer was sent, so a call is never paid twice. A free Skyfire `kya` token is still tried first because it costs nothing. Setup guides and `payment_status` now list the wallet first.
+**2.3.0**: **x402 payments now follow the real x402 v2 protocol.** Versions 2.2.0 and earlier sent a plain USDC transfer and a transaction hash in an `X-402-Payment-Receipt` header; that is not part of x402, and the RDX services do not accept it, so a wallet could be debited without getting data. Now the wallet only **signs** an EIP-3009 `transferWithAuthorization` offline and sends it in the `PAYMENT-SIGNATURE` header; the service's facilitator verifies and settles it on Base. Consequences: **no ETH for gas and no RPC endpoint are needed any more** (`BASE_RPC_URL` is gone, `web3` is replaced by the lighter `eth-account`), funds move only when the service settles the authorization (a rejected payment costs nothing), and a signed authorization can be settled at most once, so retrying can never pay twice. If you used 2.2.0 with `BUYER_PRIVATE_KEY`, upgrade.
+
+**2.2.0**: payment priority changed. **x402 on Base is now the primary rail and Skyfire the secondary one** (it was the other way round). With both keys set, calls are paid on-chain; Skyfire is used only if x402 fails before any transaction is sent (empty wallet, unsupported invoice), never after a transfer was sent, so a call is never paid twice. A free Skyfire `kya` token is still tried first because it costs nothing. Setup guides and `payment_status` now list the wallet first.
 
 **2.1.1**: adds the MCP Registry ownership marker and `server.json` (no code changes).
 
@@ -56,7 +58,7 @@ Agents discover the tools for free, then pay per call (from **$0.001 to $0.10 US
 | Tool | Service | Cost (USDC) | What it returns |
 |---|---|---|---|
 | `evaluate_math_or_quant_expression` | `sandbox` | $0.002 | Deterministic SymPy/NumPy math results |
-| `calculate_quant_finance_model` | `sandbox` | $0.002 | Kelly Criterion, AMM slippage, compound APY, Black-Scholes |
+| `calculate_quant_finance_model` | `sandbox` | $0.002 | Kelly, AMM slippage, compound APY, Black-Scholes and binomial options, impermanent loss, VaR, NPV/IRR |
 | `extract_clean_web_markdown` | `reader` | $0.005 | Any webpage as clean, LLM-ready Markdown |
 | `audit_package_dependency` | `deps` | $0.005 | CVEs via OSV.dev plus latest registry version |
 | `audit_domain_trust_and_ssl` | `domain-trust` | $0.005 | RDAP domain age, TLS/SSL validity, SPF/DMARC, URLhaus phishing status |
@@ -72,6 +74,18 @@ Agents discover the tools for free, then pay per call (from **$0.001 to $0.10 US
 | `get_global_coffee_commodities` | `coffee` | $0.01 | Arabica, Robusta, Vietnam farmgate (VND/kg) |
 | `get_travel_flash_deals` | `travel` | $0.05 | Flight error fares and hotel discounts |
 
+`calculate_quant_finance_model` takes `calc_type` and a `params` object. Inputs ending in `_pct` are percentages (`12` means 12%); option `risk_free_rate` and `volatility` are decimals (`0.05` means 5%). A missing or misnamed input is answered with a validation error that names it.
+
+| `calc_type` | Required `params` |
+|---|---|
+| `kelly_criterion` | `win_prob` (0 to 1), `win_loss_ratio`, `bankroll_usd` |
+| `amm_slippage` | `amount_in`, `reserve_in`, `reserve_out` |
+| `compound_apy` | `apr_pct`, `compounds_per_year` |
+| `options_black_scholes`, `options_binomial` | `spot_price`, `strike_price`, `time_to_expiry_years`, `risk_free_rate`, `volatility`, `option_type` (`call` or `put`) |
+| `impermanent_loss` | `price_ratio` (price now / price at deposit) |
+| `value_at_risk` | `portfolio_value_usd` and exactly one of `daily_volatility_pct` or `annual_volatility_pct` |
+| `npv_irr` | `cash_flows` (list of numbers), `discount_rate_pct` |
+
 Every service lives at `https://<service>.rdxdata.xyz`. Call `list_rdx_catalog` first (free): it returns every endpoint, price and data-freshness note, and reports whether a payment method is configured.
 
 ## Install
@@ -85,7 +99,7 @@ pip install rdx-data-mcp
 rdx-data-mcp
 ```
 
-Python 3.10+. Set `SKYFIRE_API_KEY`, `BUYER_PRIVATE_KEY`, or both (Skyfire is tried first). Blank values are treated as unset.
+Python 3.10+. Set `BUYER_PRIVATE_KEY` (Base USDC wallet, primary rail), `SKYFIRE_API_KEY` (secondary rail), or both (the wallet is used first). Blank values are treated as unset.
 
 ### Claude Desktop
 
@@ -98,9 +112,8 @@ Edit `claude_desktop_config.json` (macOS: `~/Library/Application Support/Claude/
       "command": "uvx",
       "args": ["rdx-data-mcp"],
       "env": {
-        "SKYFIRE_API_KEY": "your_skyfire_buyer_agent_api_key",
-        "BUYER_PRIVATE_KEY": "",
-        "BASE_RPC_URL": "https://rpc.ankr.com/base"
+        "BUYER_PRIVATE_KEY": "0x_private_key_of_a_dedicated_low_balance_wallet",
+        "SKYFIRE_API_KEY": ""
       }
     }
   }
@@ -228,7 +241,7 @@ A Skyfire `kya` (identity-only) token costs nothing, so it is tried before any o
 ### Option A: Base USDC wallet (x402 / AgentCash), primary
 
 1. Create a **dedicated wallet** for the agent. Never reuse a main wallet.
-2. Send it USDC on **Base mainnet** (contract `0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913`) plus a few cents of ETH on Base for gas. Most exchanges that support Base withdrawals work.
+2. Send it USDC on **Base mainnet** (contract `0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913`). Most exchanges that support Base withdrawals work. **No ETH is needed**: the wallet only signs, and the service's facilitator pays the gas when it settles.
 3. Put the wallet's private key in `BUYER_PRIVATE_KEY`.
 
 ### Option B: Skyfire, secondary
@@ -243,22 +256,22 @@ Skyfire tokens for services listed in the Skyfire Directory need the seller's se
 
 ## How payment works
 
-1. The request is sent without credentials. If the service answers HTTP 402, the invoice (`asset`, `payTo`, `amount`) is decoded from the Base64 `Payment-Required` header, or from the JSON body.
-2. With `BUYER_PRIVATE_KEY` (primary rail): an ERC-20 USDC `transfer` is sent on Base (chain id 8453), the server waits 6 seconds, then retries the identical request with `X-402-Payment-Receipt: <tx hash>`.
-3. If x402 fails **before any transaction is sent** (empty wallet, no gas, unsupported network or asset, unreadable invoice, no RPC) and `SKYFIRE_API_KEY` is set, a Skyfire token is used instead. Skyfire is never tried after a transfer was sent or may have been sent, and never to get around the spending cap.
+1. The request is sent without credentials. If the service answers HTTP 402, the payment requirements (`scheme`, `network`, `asset`, `payTo`, `amount`) are decoded from the Base64 `PAYMENT-REQUIRED` header, or from the JSON body.
+2. With `BUYER_PRIVATE_KEY` (primary rail, x402 v2 `exact` scheme): the wallet signs an EIP-3009 `transferWithAuthorization` for exactly that amount of USDC on Base (chain id 8453) and the identical request is retried with the signed payload in the `PAYMENT-SIGNATURE` header (`X-PAYMENT` for x402 v1 sellers). Nothing is broadcast by this server. The service's facilitator verifies the signature and settles the transfer on-chain, and the settlement transaction hash comes back in the `PAYMENT-RESPONSE` header.
+3. If x402 cannot complete and **nothing was settled** (unsupported network, asset or scheme, unreadable invoice, or the service rejected the authorization, for example because the wallet holds no USDC) and `SKYFIRE_API_KEY` is set, a Skyfire token is used instead. Skyfire is never tried when the outcome is unknown (a timeout or server error after the authorization was sent), and never to get around the spending cap.
 4. Without `BUYER_PRIVATE_KEY`, Skyfire is used directly. A free `kya` token (for example for `get_crypto_market_pulse`) is tried first even when a wallet is set, because it costs nothing.
 5. With neither rail usable, the tool returns a structured `payment_required` result with the decoded invoice and exact setup steps, wallet first.
 
-Every request times out after 25 seconds. Successful results include an `_rdx_payment` field showing the protocol used and, for x402, the transaction hash. If a payment is sent but the service has not accepted the receipt yet, the tool says so and an identical retry re-submits the saved receipt instead of paying again.
+Getting the price quote times out after 25 seconds. Once a payment is attached the request waits up to 55 seconds (`RDX_PAID_TIMEOUT_SECONDS`, 10 to 120), because a few services are slow (wallet intelligence can take 30 seconds or more) and the payment is only settled when the service answers. Successful results include include an `_rdx_payment` field showing the protocol used and, for x402, the payer and the settlement transaction hash. If the service times out or fails after receiving a signed authorization, an identical retry re-sends the same authorization, which can be settled at most once, so it is never paid twice. If the service rejects the authorization (`payment_not_accepted`), the reason is returned and nothing was charged.
 
 ## Safety
 
 An autonomous wallet needs guard rails, so these are built in:
 
 - Only `https://*.rdxdata.xyz` is ever called or paid.
-- Only **USDC on Base mainnet** is ever sent. Testnet or other-asset invoices are refused.
+- Only **USDC on Base mainnet** is ever authorized. Testnet, other-asset or non-`exact` invoices are refused.
 - Each payment is capped at **0.25 USDC** by default (`RDX_MAX_PAYMENT_USDC`). Larger invoices are refused and nothing is paid.
-- On-chain sends are serialized so concurrent calls cannot collide on the wallet nonce.
+- Each authorization has a random nonce and a short validity window (the service's `maxTimeoutSeconds`, 30 to 900 seconds), and is signed only for the amount the service asked.
 - Private keys and Skyfire keys are never logged or returned in results. Logs go to stderr.
 - Tool inputs are validated before any request is made.
 
@@ -269,9 +282,9 @@ Use a wallet that holds only what you are willing to spend.
 | Variable | Default | Purpose |
 |---|---|---|
 | `SKYFIRE_API_KEY` | unset | Skyfire Buyer agent API key (secondary payment rail) |
-| `BUYER_PRIVATE_KEY` | unset | Hex private key of a Base wallet holding USDC (primary payment rail) |
-| `BASE_RPC_URL` | `https://rpc.ankr.com/base` | Base mainnet RPC. `https://mainnet.base.org` is used as a fallback |
+| `BUYER_PRIVATE_KEY` | unset | Hex private key of a Base wallet holding USDC (primary payment rail; signs offline, no ETH or RPC needed) |
 | `RDX_MAX_PAYMENT_USDC` | `0.25` | Per-call payment cap |
+| `RDX_PAID_TIMEOUT_SECONDS` | `55` | How long a request that carries a payment waits for the answer (10 to 120) |
 | `RDX_SKYFIRE_TOKEN_TYPE` | auto | Force `kya`, `pay` or `kya-pay` for every call |
 | `RDX_SKYFIRE_SERVICE_IDS` | unset | JSON map of sub-domain to Skyfire seller service ID |
 | `SKYFIRE_API_BASE` | `https://api.skyfire.xyz` | Skyfire API base URL |

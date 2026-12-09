@@ -4,7 +4,7 @@ import asyncio
 import base64
 import json
 import sys
-import types
+import time
 from decimal import Decimal
 
 import httpx
@@ -15,11 +15,14 @@ from rdx_data_mcp import payment
 URL = "https://pulse.rdxdata.xyz/v1/pulse/market"
 PAY_TO = "0x" + "ab" * 20
 TX = "0x" + "11" * 32
+PAYER = "0x" + "77" * 20
+SIG = "0x" + "5a" * 65
+KEY = "0x" + "22" * 32
 ENV_VARS = (
     "SKYFIRE_API_KEY",
     "BUYER_PRIVATE_KEY",
-    "BASE_RPC_URL",
     "RDX_MAX_PAYMENT_USDC",
+    "RDX_PAID_TIMEOUT_SECONDS",
     "RDX_SKYFIRE_TOKEN_TYPE",
     "RDX_SKYFIRE_SERVICE_IDS",
     "RDX_ALLOW_CUSTOM_HOSTS",
@@ -35,12 +38,8 @@ def run(coro):
 def clean_state(monkeypatch):
     for name in ENV_VARS:
         monkeypatch.delenv(name, raising=False)
-    payment._pending_receipts.clear()
-
-    async def no_sleep(_seconds):
-        return None
-
-    monkeypatch.setattr(payment, "_sleep", no_sleep)
+    payment._pending_payments.clear()
+    payment._blocked_requests.clear()
 
 
 def install(monkeypatch, handler):
@@ -51,29 +50,69 @@ def install(monkeypatch, handler):
     )
 
 
+def b64(document):
+    return base64.b64encode(json.dumps(document).encode()).decode()
+
+
+def decode(header_value):
+    return json.loads(base64.b64decode(header_value))
+
+
 def invoice_response(
-    amount="10000", network="base", asset=payment.BASE_USDC_ADDRESS, pay_to=PAY_TO, as_header=True
+    amount="10000",
+    network="base",
+    asset=payment.BASE_USDC_ADDRESS,
+    pay_to=PAY_TO,
+    as_header=True,
+    scheme="exact",
+    resource=None,
+    max_timeout=None,
 ):
-    body = {
-        "x402Version": 2,
-        "accepts": [
-            {"scheme": "exact", "network": network, "amount": amount, "asset": asset, "payTo": pay_to}
-        ],
-    }
+    requirement = {"scheme": scheme, "network": network, "amount": amount, "asset": asset, "payTo": pay_to}
+    if max_timeout is not None:
+        requirement["maxTimeoutSeconds"] = max_timeout
+    body = {"x402Version": 2, "accepts": [requirement]}
+    if resource is not None:
+        body["resource"] = resource
     if as_header:
-        encoded = base64.b64encode(json.dumps(body).encode()).decode()
-        return httpx.Response(402, headers={"Payment-Required": encoded}, json={})
+        return httpx.Response(402, headers={"Payment-Required": b64(body)}, json={})
     return httpx.Response(402, json=body)
 
 
-def install_transfer(monkeypatch, tx_hash=TX):
+def settled(transaction=TX):
+    """A 200 response carrying the facilitator's settlement receipt."""
+    receipt = {"success": True, "transaction": transaction, "network": "eip155:8453", "payer": PAYER}
+    return httpx.Response(200, json={"ok": True}, headers={"PAYMENT-RESPONSE": b64(receipt)})
+
+
+def install_signing(monkeypatch):
+    """Replace the real EIP-3009 signing; records the invoice of every signature made."""
     calls = []
 
-    async def fake_transfer(private_key, invoice):
+    def fake_sign(private_key, invoice, **kwargs):
         calls.append(invoice)
-        return tx_hash
+        authorization = {
+            "from": PAYER,
+            "to": invoice.pay_to,
+            "value": str(invoice.amount_atomic),
+            "validAfter": "1",
+            "validBefore": "2",
+            "nonce": "0x" + "00" * 32,
+        }
+        return SIG, authorization, PAYER
 
-    monkeypatch.setattr(payment, "_send_usdc_transfer", fake_transfer)
+    monkeypatch.setattr(payment, "_sign_authorization", fake_sign)
+    return calls
+
+
+def install_failing_signing(monkeypatch, code):
+    calls = []
+
+    def fake_sign(private_key, invoice, **kwargs):
+        calls.append(invoice)
+        raise payment.PaymentError(code, f"simulated {code}")
+
+    monkeypatch.setattr(payment, "_sign_authorization", fake_sign)
     return calls
 
 
@@ -173,7 +212,9 @@ def test_guide_without_any_keys_decodes_base64_header(monkeypatch):
     assert result["invoice"]["amount_usdc"] == "0.05"
     assert result["invoice"]["pay_to"] == PAY_TO
     assert result["invoice"]["network"] == "base"
-    assert "BUYER_PRIVATE_KEY" in result["how_to_pay"]["option_1_base_usdc_wallet"]["env"]
+    wallet = result["how_to_pay"]["option_1_base_usdc_wallet"]
+    assert list(wallet["env"]) == ["BUYER_PRIVATE_KEY"]  # no RPC endpoint is needed any more
+    assert "No ETH is needed" in " ".join(wallet["steps"])
     assert "SKYFIRE_API_KEY" in result["how_to_pay"]["option_2_skyfire"]["env"]
 
 
@@ -197,16 +238,50 @@ def test_decimal_amount_string_is_treated_as_usdc(monkeypatch):
     assert result["invoice"]["amount_usdc"] == "0.01"
 
 
-def test_pays_on_base_and_retries_with_receipt(monkeypatch):
-    monkeypatch.setenv("BUYER_PRIVATE_KEY", "0x" + "22" * 32)
-    transfers = install_transfer(monkeypatch)
+def test_exact_requirement_on_base_is_preferred(monkeypatch):
+    base_exact = {
+        "scheme": "exact",
+        "network": "eip155:8453",
+        "amount": "20000",
+        "asset": payment.BASE_USDC_ADDRESS,
+        "payTo": PAY_TO,
+    }
+    body = {
+        "x402Version": 2,
+        "accepts": [
+            {**base_exact, "network": "eip155:1", "amount": "1"},
+            {**base_exact, "scheme": "upto", "amount": "2"},
+            base_exact,
+        ],
+    }
+    install(monkeypatch, lambda request: httpx.Response(402, json=body))
+    result = run(payment.call_rdx_endpoint(URL))
+
+    assert result["invoice"]["amount_usdc"] == "0.02"
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [(None, 300), (5, 30), (120, 120), (99999, 900), ("abc", 300)],
+)
+def test_authorization_validity_window_is_clamped(raw, expected):
+    requirement = {"scheme": "exact", "network": "base", "amount": "1", "payTo": PAY_TO}
+    if raw is not None:
+        requirement["maxTimeoutSeconds"] = raw
+    assert payment._invoice_from_requirement(requirement).max_timeout_seconds == expected
+
+
+def test_pays_with_a_signed_authorization_and_retries(monkeypatch):
+    monkeypatch.setenv("BUYER_PRIVATE_KEY", KEY)
+    signed = install_signing(monkeypatch)
     seen = []
 
     def handler(request):
-        seen.append((str(request.url), request.headers.get("X-402-Payment-Receipt")))
-        if request.headers.get("X-402-Payment-Receipt") == TX:
-            return httpx.Response(200, json={"ok": True})
-        return invoice_response()
+        header = request.headers.get("PAYMENT-SIGNATURE")
+        seen.append((str(request.url), header))
+        if header:
+            return settled()
+        return invoice_response(resource={"url": URL, "mimeType": "application/json"})
 
     install(monkeypatch, handler)
     result = run(payment.call_rdx_endpoint(URL, params={"url": "https://example.com", "skip": None}))
@@ -214,31 +289,134 @@ def test_pays_on_base_and_retries_with_receipt(monkeypatch):
     assert result["ok"] is True
     assert result["_rdx_payment"] == {
         "protocol": "x402",
-        "tx_hash": TX,
         "amount_usdc": "0.01",
         "network": "base",
+        "payer": PAYER,
+        "tx_hash": TX,
+        "explorer_url": f"https://basescan.org/tx/{TX}",
     }
-    assert len(transfers) == 1
-    assert transfers[0].amount_atomic == 10000
-    assert transfers[0].pay_to == PAY_TO
+    assert len(signed) == 1
+    assert signed[0].amount_atomic == 10000
+    assert signed[0].pay_to == PAY_TO
     assert seen[0][0] == seen[1][0]  # identical request retried (same URL and params)
     assert "skip" not in seen[0][0]
-    assert seen[1][1] == TX
+
+    document = decode(seen[1][1])
+    assert document["x402Version"] == 2
+    assert document["accepted"]["payTo"] == PAY_TO  # the seller's own requirement, unchanged
+    assert document["accepted"]["amount"] == "10000"
+    assert document["resource"] == {"url": URL, "mimeType": "application/json"}
+    assert document["payload"]["signature"] == SIG
+    assert document["payload"]["authorization"]["value"] == "10000"
+    assert payment._pending_payments == {}
+
+
+def test_success_without_a_settlement_receipt_has_no_tx_hash(monkeypatch):
+    monkeypatch.setenv("BUYER_PRIVATE_KEY", KEY)
+    install_signing(monkeypatch)
+    install(
+        monkeypatch,
+        lambda request: httpx.Response(200, json={"ok": True})
+        if request.headers.get("PAYMENT-SIGNATURE")
+        else invoice_response(),
+    )
+    result = run(payment.call_rdx_endpoint(URL))
+
+    assert result["_rdx_payment"] == {
+        "protocol": "x402",
+        "amount_usdc": "0.01",
+        "network": "base",
+        "payer": PAYER,
+        "settlement_receipt": "not returned",
+    }
+
+
+def test_unreadable_settlement_header_is_reported_by_name_only(monkeypatch):
+    monkeypatch.setenv("BUYER_PRIVATE_KEY", KEY)
+    install_signing(monkeypatch)
+    install(
+        monkeypatch,
+        lambda request: httpx.Response(
+            200, json={"ok": True}, headers={"X-Payment-Response": "not-a-receipt", "X-Other": "1"}
+        )
+        if request.headers.get("PAYMENT-SIGNATURE")
+        else invoice_response(),
+    )
+    meta = run(payment.call_rdx_endpoint(URL))["_rdx_payment"]
+
+    assert "tx_hash" not in meta
+    assert meta["payment_headers_seen"] == ["x-payment-response"]  # the value is never echoed
+    assert "not-a-receipt" not in json.dumps(meta)
+
+
+@pytest.mark.parametrize(
+    "receipt",
+    [
+        b64({"success": True, "txHash": TX}),
+        b64({"success": True, "transactionHash": TX}),
+        json.dumps({"success": True, "transaction": TX}),  # plain JSON, not Base64
+        TX,  # a bare transaction hash
+    ],
+)
+def test_settlement_receipts_in_other_shapes_are_understood(monkeypatch, receipt):
+    monkeypatch.setenv("BUYER_PRIVATE_KEY", KEY)
+    install_signing(monkeypatch)
+    install(
+        monkeypatch,
+        lambda request: httpx.Response(200, json={"ok": True}, headers={"PAYMENT-RESPONSE": receipt})
+        if request.headers.get("PAYMENT-SIGNATURE")
+        else invoice_response(),
+    )
+    meta = run(payment.call_rdx_endpoint(URL))["_rdx_payment"]
+
+    assert meta["tx_hash"] == TX
+    assert meta["explorer_url"] == f"https://basescan.org/tx/{TX}"
+
+
+def test_x402_v1_seller_gets_the_x_payment_header(monkeypatch):
+    monkeypatch.setenv("BUYER_PRIVATE_KEY", KEY)
+    install_signing(monkeypatch)
+    body = {
+        "x402Version": 1,
+        "accepts": [
+            {"scheme": "exact", "network": "base", "maxAmountRequired": "20000", "asset": "USDC", "payTo": PAY_TO}
+        ],
+    }
+    seen = {}
+
+    def handler(request):
+        if request.headers.get("X-PAYMENT"):
+            seen["headers"] = dict(request.headers)
+            return httpx.Response(200, json={"ok": True})
+        return httpx.Response(402, json=body)
+
+    install(monkeypatch, handler)
+    result = run(payment.call_rdx_endpoint(URL))
+
+    assert result["ok"] is True
+    assert "payment-signature" not in seen["headers"]
+    document = decode(seen["headers"]["x-payment"])
+    assert document["x402Version"] == 1
+    assert (document["scheme"], document["network"]) == ("exact", "base")
+    assert document["payload"]["signature"] == SIG
 
 
 def test_post_body_is_resent_unchanged_after_payment(monkeypatch):
-    monkeypatch.setenv("BUYER_PRIVATE_KEY", "0x" + "22" * 32)
-    install_transfer(monkeypatch)
+    monkeypatch.setenv("BUYER_PRIVATE_KEY", KEY)
+    install_signing(monkeypatch)
     bodies = []
 
     def handler(request):
         bodies.append(json.loads(request.content))
-        if request.headers.get("X-402-Payment-Receipt"):
+        if request.headers.get("PAYMENT-SIGNATURE"):
             return httpx.Response(200, json={"kelly": 0.2})
         return invoice_response()
 
     install(monkeypatch, handler)
-    body = {"calc_type": "kelly_criterion", "params": {"p": 0.6, "b": 1}}
+    body = {
+        "calc_type": "kelly_criterion",
+        "params": {"win_prob": 0.6, "win_loss_ratio": 1, "bankroll_usd": 1000},
+    }
     result = run(
         payment.call_rdx_endpoint(
             "https://sandbox.rdxdata.xyz/v1/sandbox/quant", method="POST", json_body=body
@@ -249,23 +427,23 @@ def test_post_body_is_resent_unchanged_after_payment(monkeypatch):
     assert bodies == [body, body]
 
 
-def test_amount_above_cap_is_refused_and_nothing_is_paid(monkeypatch):
-    monkeypatch.setenv("BUYER_PRIVATE_KEY", "0x" + "22" * 32)
-    transfers = install_transfer(monkeypatch)
+def test_amount_above_cap_is_refused_and_nothing_is_signed(monkeypatch):
+    monkeypatch.setenv("BUYER_PRIVATE_KEY", KEY)
+    signed = install_signing(monkeypatch)
     install(monkeypatch, lambda request: invoice_response(amount="300000"))
     result = run(payment.call_rdx_endpoint(URL))
 
     assert result["error"] == "amount_exceeds_cap"
-    assert transfers == []
+    assert signed == []
 
 
 def test_cap_can_be_raised_with_env(monkeypatch):
-    monkeypatch.setenv("BUYER_PRIVATE_KEY", "0x" + "22" * 32)
+    monkeypatch.setenv("BUYER_PRIVATE_KEY", KEY)
     monkeypatch.setenv("RDX_MAX_PAYMENT_USDC", "1")
-    transfers = install_transfer(monkeypatch)
+    signed = install_signing(monkeypatch)
 
     def handler(request):
-        if request.headers.get("X-402-Payment-Receipt"):
+        if request.headers.get("PAYMENT-SIGNATURE"):
             return httpx.Response(200, json={"ok": True})
         return invoice_response(amount="300000")
 
@@ -273,67 +451,219 @@ def test_cap_can_be_raised_with_env(monkeypatch):
     result = run(payment.call_rdx_endpoint(URL))
 
     assert result["ok"] is True
-    assert len(transfers) == 1
+    assert len(signed) == 1
 
 
 def test_testnet_invoice_is_refused(monkeypatch):
-    monkeypatch.setenv("BUYER_PRIVATE_KEY", "0x" + "22" * 32)
-    transfers = install_transfer(monkeypatch)
+    monkeypatch.setenv("BUYER_PRIVATE_KEY", KEY)
+    signed = install_signing(monkeypatch)
     install(monkeypatch, lambda request: invoice_response(network="base-sepolia"))
     result = run(payment.call_rdx_endpoint(URL))
 
     assert result["error"] == "unsupported_network"
-    assert transfers == []
+    assert signed == []
 
 
 def test_non_usdc_asset_is_refused(monkeypatch):
-    monkeypatch.setenv("BUYER_PRIVATE_KEY", "0x" + "22" * 32)
-    transfers = install_transfer(monkeypatch)
+    monkeypatch.setenv("BUYER_PRIVATE_KEY", KEY)
+    signed = install_signing(monkeypatch)
     install(monkeypatch, lambda request: invoice_response(asset="0x" + "99" * 20))
     result = run(payment.call_rdx_endpoint(URL))
 
     assert result["error"] == "unsupported_asset"
-    assert transfers == []
+    assert signed == []
+
+
+def test_unsupported_scheme_is_refused(monkeypatch):
+    monkeypatch.setenv("BUYER_PRIVATE_KEY", KEY)
+    signed = install_signing(monkeypatch)
+    install(monkeypatch, lambda request: invoice_response(scheme="upto"))
+    result = run(payment.call_rdx_endpoint(URL))
+
+    assert result["error"] == "unsupported_scheme"
+    assert signed == []
 
 
 def test_unreadable_invoice_with_wallet_is_an_error(monkeypatch):
-    monkeypatch.setenv("BUYER_PRIVATE_KEY", "0x" + "22" * 32)
-    transfers = install_transfer(monkeypatch)
+    monkeypatch.setenv("BUYER_PRIVATE_KEY", KEY)
+    signed = install_signing(monkeypatch)
     install(monkeypatch, lambda request: httpx.Response(402, text="pay me"))
     result = run(payment.call_rdx_endpoint(URL))
 
     assert result["error"] == "invoice_unreadable"
-    assert transfers == []
+    assert signed == []
 
 
-def test_receipt_not_accepted_never_pays_twice(monkeypatch):
-    monkeypatch.setenv("BUYER_PRIVATE_KEY", "0x" + "22" * 32)
-    transfers = install_transfer(monkeypatch)
-    state = {"accept": False}
+def test_rejected_authorization_is_reported_and_forgotten(monkeypatch):
+    monkeypatch.setenv("BUYER_PRIVATE_KEY", KEY)
+    signed = install_signing(monkeypatch)
 
     def handler(request):
-        if state["accept"] and request.headers.get("X-402-Payment-Receipt") == TX:
-            return httpx.Response(200, json={"ok": True})
+        if request.headers.get("PAYMENT-SIGNATURE"):
+            return httpx.Response(402, json={"error": "insufficient_funds"})
+        return invoice_response()
+
+    install(monkeypatch, handler)
+    result = run(payment.call_rdx_endpoint(URL))
+
+    assert result["error"] == "payment_not_accepted"
+    assert result["reason"] == "insufficient_funds"
+    assert result["pay_to"] == PAY_TO
+    assert result["payer"] == PAYER
+    assert result["amount_usdc"] == "0.01"
+    assert len(signed) == 1
+    assert payment._pending_payments == {}
+
+
+def test_rejection_reason_is_read_from_the_payment_required_header(monkeypatch):
+    monkeypatch.setenv("BUYER_PRIVATE_KEY", KEY)
+    install_signing(monkeypatch)
+
+    def handler(request):
+        if request.headers.get("PAYMENT-SIGNATURE"):
+            return httpx.Response(
+                402, headers={"PAYMENT-REQUIRED": b64({"x402Version": 2, "error": "invalid_signature"})}
+            )
+        return invoice_response()
+
+    install(monkeypatch, handler)
+    assert run(payment.call_rdx_endpoint(URL))["reason"] == "invalid_signature"
+
+
+def test_server_error_after_signing_resends_the_same_authorization(monkeypatch):
+    monkeypatch.setenv("BUYER_PRIVATE_KEY", KEY)
+    signed = install_signing(monkeypatch)
+    state = {"fail": True}
+    sent_headers = []
+
+    def handler(request):
+        header = request.headers.get("PAYMENT-SIGNATURE")
+        if header:
+            sent_headers.append(header)
+            if state["fail"]:
+                return httpx.Response(503, json={"detail": "facilitator down"})
+            return settled()
         return invoice_response()
 
     install(monkeypatch, handler)
 
     first = run(payment.call_rdx_endpoint(URL))
-    assert first["error"] == "payment_sent_but_not_accepted"
-    assert first["tx_hash"] == TX
-    assert first["explorer_url"] == f"https://basescan.org/tx/{TX}"
-    assert len(transfers) == 1
+    assert first["error"] == "http_error"
+    assert first["status_code"] == 503
+    assert first["_rdx_payment"]["protocol"] == "x402"
+    assert "re-sends the same authorization" in first["_rdx_payment"]["note"]
+    assert len(payment._pending_payments) == 1
 
-    still_pending = run(payment.call_rdx_endpoint(URL))
-    assert still_pending["error"] == "payment_sent_but_not_accepted"
-    assert len(transfers) == 1  # no second payment
+    state["fail"] = False
+    second = run(payment.call_rdx_endpoint(URL))
+    assert second["ok"] is True
+    assert second["_rdx_payment"]["resent_authorization"] is True
+    assert second["_rdx_payment"]["tx_hash"] == TX
+    assert len(signed) == 1  # signed once, never again
+    assert sent_headers[0] == sent_headers[1]
+    assert payment._pending_payments == {}
 
-    state["accept"] = True
-    resumed = run(payment.call_rdx_endpoint(URL))
-    assert resumed["ok"] is True
-    assert resumed["_rdx_payment"]["reused_receipt"] is True
-    assert len(transfers) == 1
-    assert payment._pending_receipts == {}
+
+def test_timeout_after_signing_resends_the_same_authorization(monkeypatch):
+    monkeypatch.setenv("BUYER_PRIVATE_KEY", KEY)
+    signed = install_signing(monkeypatch)
+    state = {"timeout": True}
+
+    def handler(request):
+        if request.headers.get("PAYMENT-SIGNATURE"):
+            if state["timeout"]:
+                raise httpx.ReadTimeout("slow", request=request)
+            return settled()
+        return invoice_response()
+
+    install(monkeypatch, handler)
+
+    assert run(payment.call_rdx_endpoint(URL))["error"] == "timeout"
+    assert len(payment._pending_payments) == 1
+
+    state["timeout"] = False
+    second = run(payment.call_rdx_endpoint(URL))
+    assert second["ok"] is True
+    assert len(signed) == 1
+
+
+def test_client_error_after_signing_forgets_the_authorization(monkeypatch):
+    monkeypatch.setenv("BUYER_PRIVATE_KEY", KEY)
+    install_signing(monkeypatch)
+
+    def handler(request):
+        if request.headers.get("PAYMENT-SIGNATURE"):
+            return httpx.Response(400, json={"detail": "bad parameters"})
+        return invoice_response()
+
+    install(monkeypatch, handler)
+    result = run(payment.call_rdx_endpoint(URL))
+
+    assert result["error"] == "http_error"
+    assert result["status_code"] == 400
+    assert payment._pending_payments == {}
+
+
+def test_already_used_authorization_is_an_unknown_outcome_never_a_fallback(monkeypatch):
+    """First attempt times out after the seller accepted it; the re-sent authorization is then 'already used'."""
+    set_both_keys(monkeypatch)
+    signed = install_signing(monkeypatch)
+    skyfire_hits, requests_seen = [], []
+    state = {"timeout": True}
+
+    def handler(request):
+        requests_seen.append(request)
+        if request.url.host == "api.skyfire.xyz":
+            skyfire_hits.append(request)
+            return httpx.Response(200, json={"token": "jwt"})
+        if request.headers.get("PAYMENT-SIGNATURE"):
+            if state["timeout"]:
+                state["timeout"] = False
+                raise httpx.ReadTimeout("slow", request=request)
+            return httpx.Response(
+                402, json={"error": "payment_already_used: this payment authorization was already used"}
+            )
+        return invoice_response()
+
+    install(monkeypatch, handler)
+
+    assert run(payment.call_rdx_endpoint(URL, price_usdc="0.01"))["error"] == "timeout"
+
+    second = run(payment.call_rdx_endpoint(URL, price_usdc="0.01"))
+    assert second["error"] == "payment_outcome_unknown"
+    assert "Do NOT pay again" in second["message"]
+    assert second["payer"] == PAYER
+    assert second["check_wallet"] == f"https://basescan.org/address/{PAYER}#tokentxns"
+    assert skyfire_hits == []  # never paid a second time through Skyfire
+    assert len(signed) == 1
+
+    sent_so_far = len(requests_seen)
+    third = run(payment.call_rdx_endpoint(URL, price_usdc="0.01"))
+    assert third["error"] == "payment_outcome_unknown"
+    assert len(signed) == 1  # blocked: no new authorization for an identical request
+    assert len(requests_seen) == sent_so_far  # and nothing was even sent
+
+
+def test_a_block_expires_and_other_requests_are_not_blocked(monkeypatch):
+    payment._blocked_requests["k"] = time.monotonic() - 1
+    assert payment._is_blocked("k") is False
+    assert "k" not in payment._blocked_requests
+
+    monkeypatch.setenv("BUYER_PRIVATE_KEY", KEY)
+    install_signing(monkeypatch)
+    other = payment._Request("GET", URL, {"a": 1}, None).fingerprint()
+    payment._blocked_requests[other] = time.monotonic() + 600
+    install(monkeypatch, lambda request: settled() if request.headers.get("PAYMENT-SIGNATURE") else invoice_response())
+    assert run(payment.call_rdx_endpoint(URL))["ok"] is True  # different parameters: not blocked
+
+
+def test_expired_pending_authorization_is_dropped():
+    payment._pending_payments["k"] = payment._PendingPayment(
+        "PAYMENT-SIGNATURE", "v", Decimal("0.01"), PAYER, time.monotonic() - 1
+    )
+    assert payment._get_pending_payment("k") is None
+    assert "k" not in payment._pending_payments
+
 
 
 # --------------------------------------------------------------------------
@@ -343,44 +673,33 @@ def test_receipt_not_accepted_never_pays_twice(monkeypatch):
 
 def set_both_keys(monkeypatch):
     monkeypatch.setenv("SKYFIRE_API_KEY", "sk-test")
-    monkeypatch.setenv("BUYER_PRIVATE_KEY", "0x" + "22" * 32)
-
-
-def install_failing_transfer(monkeypatch, code):
-    calls = []
-
-    async def fake_transfer(private_key, invoice):
-        calls.append(invoice)
-        raise payment.PaymentError(code, f"simulated {code}")
-
-    monkeypatch.setattr(payment, "_send_usdc_transfer", fake_transfer)
-    return calls
+    monkeypatch.setenv("BUYER_PRIVATE_KEY", KEY)
 
 
 def test_x402_is_used_first_when_both_rails_are_configured(monkeypatch):
     set_both_keys(monkeypatch)
-    transfers = install_transfer(monkeypatch)
+    signed = install_signing(monkeypatch)
     skyfire_hits = []
 
     def handler(request):
         if request.url.host == "api.skyfire.xyz":
             skyfire_hits.append(request)
             return httpx.Response(200, json={"token": "jwt"})
-        if request.headers.get("X-402-Payment-Receipt") == TX:
-            return httpx.Response(200, json={"ok": True})
+        if request.headers.get("PAYMENT-SIGNATURE"):
+            return settled()
         return invoice_response()
 
     install(monkeypatch, handler)
     result = run(payment.call_rdx_endpoint(URL, price_usdc="0.01"))
 
     assert result["_rdx_payment"]["protocol"] == "x402"
-    assert len(transfers) == 1
+    assert len(signed) == 1
     assert skyfire_hits == []
 
 
-def test_skyfire_is_the_fallback_when_the_wallet_cannot_pay(monkeypatch):
+def test_skyfire_is_the_fallback_when_the_seller_rejects_the_authorization(monkeypatch):
     set_both_keys(monkeypatch)
-    transfers = install_failing_transfer(monkeypatch, "insufficient_usdc_balance")
+    signed = install_signing(monkeypatch)
     seen = {}
 
     def handler(request):
@@ -389,6 +708,8 @@ def test_skyfire_is_the_fallback_when_the_wallet_cannot_pay(monkeypatch):
         seen["kyapay"] = request.headers.get("kyapay-token")
         if seen["kyapay"]:
             return httpx.Response(200, json={"ok": True})
+        if request.headers.get("PAYMENT-SIGNATURE"):
+            return httpx.Response(402, json={"error": "insufficient_funds"})
         return invoice_response()
 
     install(monkeypatch, handler)
@@ -397,12 +718,30 @@ def test_skyfire_is_the_fallback_when_the_wallet_cannot_pay(monkeypatch):
     assert result["ok"] is True
     assert result["_rdx_payment"]["protocol"] == "skyfire"
     assert seen["kyapay"] == "jwt-fallback"
-    assert len(transfers) == 1  # attempted once and failed before anything was sent
+    assert len(signed) == 1  # signed once; the seller refused it, so nothing was settled
+
+
+def test_skyfire_is_the_fallback_when_the_wallet_cannot_sign(monkeypatch):
+    set_both_keys(monkeypatch)
+    signed = install_failing_signing(monkeypatch, "invalid_private_key")
+
+    def handler(request):
+        if request.url.host == "api.skyfire.xyz":
+            return httpx.Response(200, json={"token": "jwt"})
+        if request.headers.get("kyapay-token"):
+            return httpx.Response(200, json={"ok": True})
+        return invoice_response()
+
+    install(monkeypatch, handler)
+    result = run(payment.call_rdx_endpoint(URL, price_usdc="0.01"))
+
+    assert result["_rdx_payment"]["protocol"] == "skyfire"
+    assert len(signed) == 1
 
 
 def test_unsupported_invoice_falls_back_to_skyfire(monkeypatch):
     set_both_keys(monkeypatch)
-    transfers = install_transfer(monkeypatch)
+    signed = install_signing(monkeypatch)
 
     def handler(request):
         if request.url.host == "api.skyfire.xyz":
@@ -415,65 +754,71 @@ def test_unsupported_invoice_falls_back_to_skyfire(monkeypatch):
     result = run(payment.call_rdx_endpoint(URL, price_usdc="0.01"))
 
     assert result["_rdx_payment"]["protocol"] == "skyfire"
-    assert transfers == []
+    assert signed == []
 
 
 def test_both_rails_failing_reports_the_x402_error_with_the_skyfire_note(monkeypatch):
     set_both_keys(monkeypatch)
-    install_failing_transfer(monkeypatch, "insufficient_eth_for_gas")
+    install_signing(monkeypatch)
 
     def handler(request):
         if request.url.host == "api.skyfire.xyz":
             return httpx.Response(401, json={"message": "bad key"})
+        if request.headers.get("PAYMENT-SIGNATURE"):
+            return httpx.Response(402, json={"error": "insufficient_funds"})
         return invoice_response()
 
     install(monkeypatch, handler)
     result = run(payment.call_rdx_endpoint(URL, price_usdc="0.01"))
 
-    assert result["error"] == "insufficient_eth_for_gas"
+    assert result["error"] == "payment_not_accepted"
     assert "skyfire_token_error" in result["skyfire_fallback"]
 
 
-def test_no_skyfire_fallback_after_a_payment_was_sent(monkeypatch):
+def test_no_skyfire_fallback_when_the_outcome_is_unknown(monkeypatch):
     set_both_keys(monkeypatch)
-    transfers = install_transfer(monkeypatch)
+    install_signing(monkeypatch)
     skyfire_hits = []
 
     def handler(request):
         if request.url.host == "api.skyfire.xyz":
             skyfire_hits.append(request)
             return httpx.Response(200, json={"token": "jwt"})
-        return invoice_response()  # the seller never accepts the receipt
-
-    install(monkeypatch, handler)
-    result = run(payment.call_rdx_endpoint(URL, price_usdc="0.01"))
-
-    assert result["error"] == "payment_sent_but_not_accepted"
-    assert len(transfers) == 1
-    assert skyfire_hits == []
-
-
-def test_no_skyfire_fallback_when_a_send_may_have_been_broadcast(monkeypatch):
-    set_both_keys(monkeypatch)
-    install_failing_transfer(monkeypatch, "transaction_failed")
-    skyfire_hits = []
-
-    def handler(request):
-        if request.url.host == "api.skyfire.xyz":
-            skyfire_hits.append(request)
-            return httpx.Response(200, json={"token": "jwt"})
+        if request.headers.get("PAYMENT-SIGNATURE"):
+            return httpx.Response(500, json={"detail": "boom"})  # may or may not have settled
         return invoice_response()
 
     install(monkeypatch, handler)
     result = run(payment.call_rdx_endpoint(URL, price_usdc="0.01"))
 
-    assert result["error"] == "transaction_failed"
+    assert result["error"] == "http_error"
+    assert result["status_code"] == 500
+    assert skyfire_hits == []
+
+
+def test_no_skyfire_fallback_after_a_timeout_following_the_signature(monkeypatch):
+    set_both_keys(monkeypatch)
+    install_signing(monkeypatch)
+    skyfire_hits = []
+
+    def handler(request):
+        if request.url.host == "api.skyfire.xyz":
+            skyfire_hits.append(request)
+            return httpx.Response(200, json={"token": "jwt"})
+        if request.headers.get("PAYMENT-SIGNATURE"):
+            raise httpx.ReadTimeout("slow", request=request)
+        return invoice_response()
+
+    install(monkeypatch, handler)
+    result = run(payment.call_rdx_endpoint(URL, price_usdc="0.01"))
+
+    assert result["error"] == "timeout"
     assert skyfire_hits == []
 
 
 def test_spending_cap_is_not_bypassed_through_skyfire(monkeypatch):
     set_both_keys(monkeypatch)
-    transfers = install_transfer(monkeypatch)
+    signed = install_signing(monkeypatch)
     skyfire_hits = []
 
     def handler(request):
@@ -486,13 +831,13 @@ def test_spending_cap_is_not_bypassed_through_skyfire(monkeypatch):
     result = run(payment.call_rdx_endpoint(URL, price_usdc="0.30"))
 
     assert result["error"] == "amount_exceeds_cap"
-    assert transfers == []
+    assert signed == []
     assert skyfire_hits == []
 
 
-def test_free_kya_token_is_tried_before_spending_on_chain(monkeypatch):
+def test_free_kya_token_is_tried_before_signing_anything(monkeypatch):
     set_both_keys(monkeypatch)
-    transfers = install_transfer(monkeypatch)
+    signed = install_signing(monkeypatch)
 
     def handler(request):
         if request.url.host == "api.skyfire.xyz":
@@ -503,25 +848,25 @@ def test_free_kya_token_is_tried_before_spending_on_chain(monkeypatch):
     result = run(payment.call_rdx_endpoint(URL, price_usdc="0.001", skyfire_token_type="kya"))
 
     assert result["_rdx_payment"] == {"protocol": "skyfire", "token_type": "kya"}
-    assert transfers == []
+    assert signed == []
 
 
 def test_rejected_kya_token_falls_through_to_the_wallet(monkeypatch):
     set_both_keys(monkeypatch)
-    transfers = install_transfer(monkeypatch)
+    signed = install_signing(monkeypatch)
 
     def handler(request):
         if request.url.host == "api.skyfire.xyz":
             return httpx.Response(200, json={"token": "jwt-kya"})
-        if request.headers.get("X-402-Payment-Receipt") == TX:
-            return httpx.Response(200, json={"ok": True})
+        if request.headers.get("PAYMENT-SIGNATURE"):
+            return settled()
         return invoice_response()
 
     install(monkeypatch, handler)
     result = run(payment.call_rdx_endpoint(URL, price_usdc="0.01", skyfire_token_type="kya"))
 
     assert result["_rdx_payment"]["protocol"] == "x402"
-    assert len(transfers) == 1
+    assert len(signed) == 1
 
 
 def test_payment_status_reports_the_rail_order(monkeypatch):
@@ -574,15 +919,16 @@ def test_list_json_and_plain_text_responses_are_wrapped(monkeypatch):
 
 
 def test_server_errors_are_reported_and_never_paid(monkeypatch):
-    monkeypatch.setenv("BUYER_PRIVATE_KEY", "0x" + "22" * 32)
-    transfers = install_transfer(monkeypatch)
+    monkeypatch.setenv("BUYER_PRIVATE_KEY", KEY)
+    signed = install_signing(monkeypatch)
     install(monkeypatch, lambda request: httpx.Response(500, json={"detail": "boom"}))
     result = run(payment.call_rdx_endpoint(URL))
 
     assert result["error"] == "http_error"
     assert result["status_code"] == 500
     assert result["detail"] == {"detail": "boom"}
-    assert transfers == []
+    assert signed == []
+
 
 
 def test_timeout_is_reported(monkeypatch):
@@ -608,128 +954,174 @@ def test_payment_status_never_reveals_secrets(monkeypatch):
     assert "33" * 32 not in json.dumps(status)
 
 
+
 # --------------------------------------------------------------------------
-# On-chain transfer, against a fake of the small web3 surface we use
+# Offline signing of the EIP-3009 authorization
 # --------------------------------------------------------------------------
 
 
-def install_fake_web3(monkeypatch, *, usdc_balance=5_000_000, eth_balance=10**17, chain=8453):
-    sent = {}
-
-    class Call:
-        def __init__(self, value=None):
-            self.value = value
-
-        def call(self):
-            return self.value
-
-        def build_transaction(self, tx):
-            sent["tx_request"] = tx
-            return {**tx, "gas": 60_000}
-
-    class Functions:
-        def balanceOf(self, owner):
-            return Call(usdc_balance)
-
-        def transfer(self, to, value):
-            sent["transfer"] = (to, value)
-            return Call()
-
-    class Contract:
-        functions = Functions()
-
-    class Signed:
-        raw_transaction = b"\x01\x02"
-
-    class Account:
-        address = "0x" + "11" * 20
-
-        def sign_transaction(self, tx):
-            sent["signed"] = tx
-            return Signed()
-
-    class Eth:
-        chain_id = chain
-        gas_price = 1_000_000
-        max_priority_fee = 1_000
-        account = types.SimpleNamespace(from_key=lambda key: Account())
-
-        def contract(self, address, abi):
-            sent["usdc_contract"] = address
-            return Contract()
-
-        def get_block(self, tag):
-            return {"baseFeePerGas": 1_000}
-
-        def get_transaction_count(self, address, tag):
-            return 7
-
-        def get_balance(self, address):
-            return eth_balance
-
-        def send_raw_transaction(self, raw):
-            sent["raw"] = raw
-            return bytes.fromhex("ab" * 32)  # .hex() has no 0x prefix, like hexbytes 1.x
-
-    class Web3:
-        class HTTPProvider:
-            def __init__(self, url, request_kwargs=None):
-                self.url = url
-
-        def __init__(self, provider):
-            self.eth = Eth()
-
-        @staticmethod
-        def to_checksum_address(address):
-            return address
-
-    module = types.ModuleType("web3")
-    module.Web3 = Web3
-    monkeypatch.setitem(sys.modules, "web3", module)
-    return sent
+def make_invoice(**overrides):
+    requirement = {
+        "scheme": "exact",
+        "network": "eip155:8453",
+        "amount": "10000",
+        "asset": payment.BASE_USDC_ADDRESS,
+        "payTo": PAY_TO,
+        "maxTimeoutSeconds": 300,
+        "extra": {"name": "USD Coin", "version": "2"},
+    }
+    requirement.update(overrides)
+    return payment._invoice_from_requirement(requirement, {"x402Version": 2, "accepts": [requirement]})
 
 
-def test_transfer_builds_signs_and_normalizes_hash(monkeypatch):
-    sent = install_fake_web3(monkeypatch)
-    tx_hash = payment._send_usdc_transfer_sync("ab" * 32, PAY_TO, 10000)
+def test_signature_recovers_to_the_wallet_and_binds_the_invoice():
+    pytest.importorskip("eth_account")
+    from eth_account import Account
+    from eth_account.messages import encode_typed_data
+    from eth_utils import to_checksum_address
 
-    assert tx_hash == "0x" + "ab" * 32
-    assert sent["transfer"] == (PAY_TO, 10000)
-    assert sent["usdc_contract"] == payment.BASE_USDC_ADDRESS
-    assert sent["tx_request"]["chainId"] == 8453
-    assert sent["tx_request"]["nonce"] == 7
-    assert sent["signed"]["gas"] == 72_000  # 60,000 estimate plus 20% buffer
-    assert sent["raw"] == b"\x01\x02"
+    now, nonce = 1_700_000_000, b"\x07" * 32
+    signature, authorization, payer = payment._sign_authorization(
+        KEY, make_invoice(), now=now, nonce=nonce
+    )
+    wallet = Account.from_key(KEY).address
+
+    assert payer == wallet
+    assert signature.startswith("0x") and len(signature) == 132
+    assert authorization == {
+        "from": wallet,
+        "to": to_checksum_address(PAY_TO),
+        "value": "10000",
+        "validAfter": str(now - 600),
+        "validBefore": str(now + 300),
+        "nonce": "0x" + "07" * 32,
+    }
+
+    def signable(chain_id):
+        return encode_typed_data(
+            domain_data={
+                "name": "USD Coin",
+                "version": "2",
+                "chainId": chain_id,
+                "verifyingContract": payment.BASE_USDC_ADDRESS,
+            },
+            message_types=payment._EIP3009_TYPES,
+            message_data={
+                "from": wallet,
+                "to": to_checksum_address(PAY_TO),
+                "value": 10000,
+                "validAfter": now - 600,
+                "validBefore": now + 300,
+                "nonce": nonce,
+            },
+        )
+
+    assert Account.recover_message(signable(8453), signature=signature) == wallet
+    # The signature is bound to Base: the same message on another chain recovers someone else.
+    assert Account.recover_message(signable(1), signature=signature) != wallet
 
 
-def test_transfer_refuses_when_usdc_balance_is_too_low(monkeypatch):
-    install_fake_web3(monkeypatch, usdc_balance=5_000)
+def test_each_signature_uses_a_fresh_random_nonce():
+    pytest.importorskip("eth_account")
+    first = payment._sign_authorization(KEY, make_invoice())[1]["nonce"]
+    second = payment._sign_authorization(KEY, make_invoice())[1]["nonce"]
+    assert first != second
+    assert len(first) == 66
+
+
+def test_invalid_private_key_is_reported_without_echoing_it():
+    pytest.importorskip("eth_account")
     with pytest.raises(payment.PaymentError) as caught:
-        payment._send_usdc_transfer_sync("ab" * 32, PAY_TO, 10000)
-    assert caught.value.code == "insufficient_usdc_balance"
+        payment._sign_authorization("not-a-key", make_invoice())
+    assert caught.value.code == "invalid_private_key"
+    assert "not-a-key" not in caught.value.message
 
 
-def test_transfer_refuses_when_eth_for_gas_is_missing(monkeypatch):
-    install_fake_web3(monkeypatch, eth_balance=0)
+def test_missing_eth_account_is_reported(monkeypatch):
+    monkeypatch.setitem(sys.modules, "eth_account", None)
     with pytest.raises(payment.PaymentError) as caught:
-        payment._send_usdc_transfer_sync("ab" * 32, PAY_TO, 10000)
-    assert caught.value.code == "insufficient_eth_for_gas"
+        payment._sign_authorization(KEY, make_invoice())
+    assert caught.value.code == "eth_account_not_installed"
 
 
-def test_transfer_refuses_a_non_base_rpc(monkeypatch):
-    install_fake_web3(monkeypatch, chain=1)
-    with pytest.raises(payment.PaymentError) as caught:
-        payment._send_usdc_transfer_sync("ab" * 32, PAY_TO, 10000)
-    assert caught.value.code == "rpc_unavailable"
+def test_payment_header_wraps_the_signature_for_x402_v2(monkeypatch):
+    install_signing(monkeypatch)
+    invoice = make_invoice()
+    name, value, payer = payment._build_payment_header(KEY, invoice)
 
-
-def test_transfer_reports_missing_web3(monkeypatch):
-    monkeypatch.setitem(sys.modules, "web3", None)
-    with pytest.raises(payment.PaymentError) as caught:
-        payment._send_usdc_transfer_sync("ab" * 32, PAY_TO, 10000)
-    assert caught.value.code == "web3_not_installed"
+    assert (name, payer) == ("PAYMENT-SIGNATURE", PAYER)
+    document = decode(value)
+    assert document["x402Version"] == 2
+    assert document["accepted"] == invoice.requirement
+    assert document["payload"]["signature"] == SIG
+    assert "resource" not in document  # only echoed when the seller sent one
 
 
 def test_http_client_timeout_is_25_seconds():
     assert payment.REQUEST_TIMEOUT_SECONDS == 25.0
     assert payment._make_client().timeout == httpx.Timeout(25.0)
+
+
+def _read_timeouts_seen(monkeypatch, handler_extra=None):
+    """Run one x402 call and return {request kind: read timeout} as the HTTP layer saw it."""
+    monkeypatch.setenv("BUYER_PRIVATE_KEY", KEY)
+    install_signing(monkeypatch)
+    seen = {}
+
+    def handler(request):
+        paid = bool(request.headers.get("PAYMENT-SIGNATURE"))
+        seen["paid" if paid else "quote"] = request.extensions["timeout"]["read"]
+        return settled() if paid else invoice_response()
+
+    install(monkeypatch, handler)
+    assert run(payment.call_rdx_endpoint(URL))["ok"] is True
+    return seen
+
+
+def test_paid_request_waits_longer_than_the_price_quote(monkeypatch):
+    """Slow upstreams (wallet intelligence) answer after 25 s; the payment must not be abandoned."""
+    monkeypatch.delenv(payment.PAID_TIMEOUT_ENV, raising=False)
+    seen = _read_timeouts_seen(monkeypatch)
+    assert seen["quote"] == payment.REQUEST_TIMEOUT_SECONDS == 25.0
+    assert seen["paid"] == payment.PAID_REQUEST_TIMEOUT_SECONDS == 55.0
+
+
+def test_paid_timeout_can_be_overridden_by_environment(monkeypatch):
+    monkeypatch.setenv(payment.PAID_TIMEOUT_ENV, "80")
+    seen = _read_timeouts_seen(monkeypatch)
+    assert seen["quote"] == 25.0
+    assert seen["paid"] == 80.0
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("", 55.0),
+        ("abc", 55.0),
+        ("nan", 55.0),
+        ("inf", 55.0),
+        ("1", 10.0),
+        ("-5", 10.0),
+        ("30", 30.0),
+        ("9999", 120.0),
+    ],
+)
+def test_paid_timeout_is_clamped(monkeypatch, raw, expected):
+    monkeypatch.setenv(payment.PAID_TIMEOUT_ENV, raw)
+    assert payment._paid_timeout_seconds() == expected
+
+
+def test_skyfire_request_also_gets_the_paid_timeout(monkeypatch):
+    monkeypatch.setenv("SKYFIRE_API_KEY", "sk-test")
+    monkeypatch.delenv(payment.PAID_TIMEOUT_ENV, raising=False)
+    seen = {}
+
+    def handler(request):
+        if request.url.host == "api.skyfire.xyz":
+            return httpx.Response(200, json={"token": "jwt-abc"})
+        seen["read"] = request.extensions["timeout"]["read"]
+        return httpx.Response(200, json={"btc": 1})
+
+    install(monkeypatch, handler)
+    assert run(payment.call_rdx_endpoint(URL, price_usdc="0.001"))["btc"] == 1
+    assert seen["read"] == 55.0

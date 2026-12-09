@@ -10,17 +10,13 @@ startCommand:
     properties:
       skyfireApiKey:
         type: string
-        description: "Optional. Skyfire Buyer agent API key (SKYFIRE_API_KEY). Preferred payment method; also unlocks the free KYA tier of get_crypto_market_pulse."
+        description: "Optional. Skyfire Buyer agent API key (SKYFIRE_API_KEY). Secondary payment rail; also unlocks the free KYA tier of get_crypto_market_pulse."
       buyerPrivateKey:
         type: string
-        description: "Optional. Private key of a dedicated wallet holding USDC on Base mainnet (BUYER_PRIVATE_KEY), used for x402 payments when Skyfire is not configured. Use a low-balance wallet."
-      baseRpcUrl:
-        type: string
-        default: "https://rpc.ankr.com/base"
-        description: "Optional. Base mainnet JSON-RPC endpoint used for USDC transfers (BASE_RPC_URL)."
+        description: "Optional. Private key of a dedicated wallet holding USDC on Base mainnet (BUYER_PRIVATE_KEY). Primary payment rail (x402); payments are signed offline, so no ETH or RPC is needed. Use a low-balance wallet."
   commandFunction: |-
     (config) => {
-      const env = { BASE_RPC_URL: config.baseRpcUrl || 'https://rpc.ankr.com/base' };
+      const env = {};
       if (config.skyfireApiKey) env.SKYFIRE_API_KEY = config.skyfireApiKey;
       if (config.buyerPrivateKey) env.BUYER_PRIVATE_KEY = config.buyerPrivateKey;
       return { command: 'rdx-data-mcp', args: [], env };

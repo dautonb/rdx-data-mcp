@@ -64,11 +64,17 @@ CASES = [
     ),
     (
         "calculate_quant_finance_model",
-        {"calc_type": "kelly_criterion", "params": {"p": 0.6, "b": 1}},
+        {
+            "calc_type": "kelly_criterion",
+            "params": {"win_prob": 0.6, "win_loss_ratio": 1, "bankroll_usd": 1000},
+        },
         u("sandbox", "/v1/sandbox/quant"),
         "POST",
         None,
-        {"calc_type": "kelly_criterion", "params": {"p": 0.6, "b": 1}},
+        {
+            "calc_type": "kelly_criterion",
+            "params": {"win_prob": 0.6, "win_loss_ratio": 1, "bankroll_usd": 1000},
+        },
     ),
     (
         "verify_citation_or_url",
@@ -467,7 +473,7 @@ def test_every_docstring_states_cost_freshness_and_inputs():
 def test_package_version_matches_pyproject():
     pyproject = Path(__file__).resolve().parents[1] / "pyproject.toml"
     match = re.search(r'^version = "([^"]+)"', pyproject.read_text(), re.MULTILINE)
-    assert match and match.group(1) == __version__ == "2.2.0"
+    assert match and match.group(1) == __version__ == "2.3.0"
 
 
 def test_registry_metadata_matches_the_package():
@@ -485,7 +491,6 @@ def test_registry_metadata_matches_the_package():
     assert {var["name"] for var in package["environmentVariables"]} == {
         "SKYFIRE_API_KEY",
         "BUYER_PRIVATE_KEY",
-        "BASE_RPC_URL",
     }
     assert all(var["isRequired"] is False for var in package["environmentVariables"])
 

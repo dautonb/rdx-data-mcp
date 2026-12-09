@@ -1,33 +1,41 @@
 """Dual-protocol autonomous payment client for the RDX Data Network.
 
-Primary rail - x402 on Base mainnet: the endpoint is called without credentials.
-On HTTP 402 the invoice is decoded (Base64 ``Payment-Required`` header, or JSON
-body). With ``BUYER_PRIVATE_KEY`` set, an ERC-20 USDC ``transfer`` is sent on Base
-(chain id 8453) and the same request is retried with
-``X-402-Payment-Receipt: <tx hash>``.
+Primary rail - x402 v2 on Base mainnet (the ``exact`` scheme). The endpoint is called
+without credentials. On HTTP 402 the payment requirements are decoded (Base64
+``PAYMENT-REQUIRED`` header, or JSON body). With ``BUYER_PRIVATE_KEY`` set, the wallet
+*signs* an EIP-3009 ``transferWithAuthorization`` for the exact USDC amount and the
+same request is retried with the signed payload in the ``PAYMENT-SIGNATURE`` header
+(``X-PAYMENT`` for x402 v1 sellers). Signing is offline: this client broadcasts nothing
+and needs no RPC endpoint and no ETH for gas. The seller's facilitator verifies the
+signature and settles the transfer on-chain, and the settlement transaction hash comes
+back in the ``PAYMENT-RESPONSE`` header. A signed authorization can be settled at most
+once, so re-sending it can never pay twice.
 
-Secondary rail - Skyfire: a token is minted with ``SKYFIRE_API_KEY`` and sent in
-the ``kyapay-token`` header. It is used (a) as the only rail when no wallet key is
-set, (b) first when the token is a free ``kya`` identity token (nothing to pay), and
-(c) as a fallback when x402 failed *before* any transaction was broadcast. It is
-never used after a transfer was sent or may have been sent, so a call is never
-paid twice. With neither rail usable, a structured guide describing how to enable
-payments is returned.
+Secondary rail - Skyfire: a token is minted with ``SKYFIRE_API_KEY`` and sent in the
+``kyapay-token`` header. It is used (a) as the only rail when no wallet key is set,
+(b) first when the token is a free ``kya`` identity token (nothing to pay), and (c) as
+a fallback when x402 could not complete and nothing was settled (unsupported invoice,
+or the seller rejected the signed authorization, for example because the wallet holds
+no USDC). It is never used when the outcome is unknown (timeout or server error after
+the authorization was sent). With neither rail usable, a structured guide describing
+how to enable payments is returned.
 
-Safety rails for an autonomous wallet: only https://*.rdxdata.xyz is ever paid,
-only USDC on Base mainnet is ever sent, and no single payment may exceed
+Safety rails for an autonomous wallet: only https://*.rdxdata.xyz is ever paid, only
+USDC on Base mainnet is ever authorized, and no single payment may exceed
 ``RDX_MAX_PAYMENT_USDC`` (default 0.25). Secrets are never logged or returned.
 """
 
 from __future__ import annotations
 
-import asyncio
 import base64
 import json
 import logging
+import math
 import os
+import re
+import secrets
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from decimal import ROUND_CEILING, Decimal, InvalidOperation
 from typing import Any
 from urllib.parse import urlparse
@@ -39,6 +47,14 @@ from . import __version__
 logger = logging.getLogger("rdx_data_mcp.payment")
 
 REQUEST_TIMEOUT_SECONDS = 25.0
+# A request that carries a payment may be served by a slow upstream (wallet intelligence takes
+# 30 s or more), and the payment is only settled once the service answers. Giving up early
+# would leave the outcome unknown, so these requests wait longer. Override with
+# RDX_PAID_TIMEOUT_SECONDS (clamped to 10-120 s; MCP clients usually give up near 60 s).
+PAID_REQUEST_TIMEOUT_SECONDS = 55.0
+PAID_TIMEOUT_ENV = "RDX_PAID_TIMEOUT_SECONDS"
+PAID_TIMEOUT_MIN_SECONDS = 10.0
+PAID_TIMEOUT_MAX_SECONDS = 120.0
 ROOT_DOMAIN = "rdxdata.xyz"
 
 BASE_CHAIN_ID = 8453
@@ -46,42 +62,34 @@ BASE_USDC_ADDRESS = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"
 USDC_DECIMALS = 6
 USDC_UNIT = Decimal(10**USDC_DECIMALS)
 BASE_NETWORK_ALIASES = frozenset({"base", "base-mainnet", "eip155:8453", "8453"})
-DEFAULT_BASE_RPC_URL = "https://rpc.ankr.com/base"
-FALLBACK_BASE_RPC_URL = "https://mainnet.base.org"
 
 SKYFIRE_DEFAULT_API_BASE = "https://api.skyfire.xyz"
 SKYFIRE_TOKEN_TYPES = ("kya", "pay", "kya-pay")
 SKYFIRE_TOKEN_TTL_SECONDS = 300
 SKYFIRE_FALLBACK_AMOUNT_USDC = Decimal("0.10")
 
-RECEIPT_HEADER = "X-402-Payment-Receipt"
-CONFIRMATION_WAIT_SECONDS = 6
-RECEIPT_RETRY_DELAYS_SECONDS = (4, 6)
-PENDING_RECEIPT_TTL_SECONDS = 600
+PAYMENT_HEADER_V2 = "PAYMENT-SIGNATURE"
+PAYMENT_HEADER_V1 = "X-PAYMENT"
+SETTLEMENT_HEADERS = ("payment-response", "x-payment-response")
+AUTH_DEFAULT_TIMEOUT_SECONDS = 300
+AUTH_MIN_TIMEOUT_SECONDS = 30
+AUTH_MAX_TIMEOUT_SECONDS = 900
+AUTH_VALID_AFTER_SKEW_SECONDS = 600
+BLOCK_AFTER_UNKNOWN_SECONDS = 600
 DEFAULT_MAX_PAYMENT_USDC = Decimal("0.25")
 MAX_TEXT_CHARS = 200_000
 
-_ERC20_ABI = [
-    {
-        "constant": False,
-        "inputs": [
-            {"name": "_to", "type": "address"},
-            {"name": "_value", "type": "uint256"},
-        ],
-        "name": "transfer",
-        "outputs": [{"name": "", "type": "bool"}],
-        "stateMutability": "nonpayable",
-        "type": "function",
-    },
-    {
-        "constant": True,
-        "inputs": [{"name": "_owner", "type": "address"}],
-        "name": "balanceOf",
-        "outputs": [{"name": "balance", "type": "uint256"}],
-        "stateMutability": "view",
-        "type": "function",
-    },
-]
+# EIP-712 type of USDC's EIP-3009 transferWithAuthorization (the x402 "exact" scheme on EVM).
+_EIP3009_TYPES = {
+    "TransferWithAuthorization": [
+        {"name": "from", "type": "address"},
+        {"name": "to", "type": "address"},
+        {"name": "value", "type": "uint256"},
+        {"name": "validAfter", "type": "uint256"},
+        {"name": "validBefore", "type": "uint256"},
+        {"name": "nonce", "type": "bytes32"},
+    ]
+}
 
 __all__ = ["PaymentError", "call_rdx_endpoint", "payment_status"]
 
@@ -176,6 +184,12 @@ class Invoice:
     pay_to: str
     network: str
     asset: str
+    scheme: str = "exact"
+    x402_version: int = 2
+    max_timeout_seconds: int = AUTH_DEFAULT_TIMEOUT_SECONDS
+    # The chosen payment requirement and the whole 402 document; both are echoed back to the seller.
+    requirement: dict[str, Any] = field(default_factory=dict, compare=False, repr=False)
+    payment_required: dict[str, Any] = field(default_factory=dict, compare=False, repr=False)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -187,28 +201,47 @@ class Invoice:
         }
 
 
-# Receipts for payments that were broadcast but not yet accepted by the seller,
-# keyed by request fingerprint, so an identical retry never pays twice.
-_pending_receipts: dict[str, tuple[str, float]] = {}
-_tx_lock: asyncio.Lock | None = None
+@dataclass(frozen=True)
+class _PendingPayment:
+    header_name: str
+    header_value: str
+    amount_usdc: Decimal
+    payer: str
+    expires: float  # time.monotonic() deadline: the authorization's validity window
 
 
-def _get_tx_lock() -> asyncio.Lock:
-    global _tx_lock
-    if _tx_lock is None:
-        _tx_lock = asyncio.Lock()
-    return _tx_lock
+# Signed authorizations whose outcome is unknown (timeout or server error), keyed by request
+# fingerprint. An identical retry re-sends the SAME authorization, which can be settled at most
+# once, so it can never pay twice.
+_pending_payments: dict[str, _PendingPayment] = {}
+
+# Requests whose earlier authorization the service reported as "already used": it was most likely
+# settled even though the response never arrived. No new authorization is signed for an identical
+# request until this deadline passes, so an agent that retries in a loop cannot pay twice.
+_blocked_requests: dict[str, float] = {}
+_ALREADY_USED = re.compile(r"already[\s_-]*used|nonce[^.]{0,24}used|replay", re.IGNORECASE)
+_TX_HASH = re.compile(r"^0x[0-9a-fA-F]{64}$")
+_TX_KEYS = ("transaction", "txHash", "transactionHash", "tx_hash", "transaction_hash")
 
 
-def _get_pending_receipt(fingerprint: str) -> str | None:
-    entry = _pending_receipts.get(fingerprint)
+def _is_blocked(fingerprint: str) -> bool:
+    deadline = _blocked_requests.get(fingerprint)
+    if deadline is None:
+        return False
+    if time.monotonic() > deadline:
+        _blocked_requests.pop(fingerprint, None)
+        return False
+    return True
+
+
+def _get_pending_payment(fingerprint: str) -> _PendingPayment | None:
+    entry = _pending_payments.get(fingerprint)
     if entry is None:
         return None
-    tx_hash, created = entry
-    if time.monotonic() - created > PENDING_RECEIPT_TTL_SECONDS:
-        _pending_receipts.pop(fingerprint, None)
+    if time.monotonic() > entry.expires:
+        _pending_payments.pop(fingerprint, None)
         return None
-    return tx_hash
+    return entry
 
 
 def _make_client() -> httpx.AsyncClient:
@@ -219,19 +252,31 @@ def _make_client() -> httpx.AsyncClient:
     )
 
 
-async def _sleep(seconds: float) -> None:
-    await asyncio.sleep(seconds)
+def _paid_timeout_seconds() -> float:
+    """Timeout for a request that carries a payment (see PAID_REQUEST_TIMEOUT_SECONDS)."""
+    raw = os.environ.get(PAID_TIMEOUT_ENV, "").strip()
+    if raw:
+        try:
+            value = float(raw)
+        except ValueError:
+            value = PAID_REQUEST_TIMEOUT_SECONDS
+        if math.isfinite(value):
+            return min(max(value, PAID_TIMEOUT_MIN_SECONDS), PAID_TIMEOUT_MAX_SECONDS)
+    return PAID_REQUEST_TIMEOUT_SECONDS
 
 
 async def _send(
     client: httpx.AsyncClient, request: _Request, headers: dict[str, str] | None = None
 ) -> httpx.Response:
+    # Extra headers mean a payment is attached: wait longer for the answer.
+    timeout = _paid_timeout_seconds() if headers else REQUEST_TIMEOUT_SECONDS
     return await client.request(
         request.method,
         request.url,
         params=request.params,
         json=request.json_body,
         headers=headers,
+        timeout=timeout,
     )
 
 
@@ -278,7 +323,10 @@ async def call_rdx_endpoint(
     except httpx.TimeoutException:
         return _error(
             "timeout",
-            f"No response from {urlparse(url).hostname} within {REQUEST_TIMEOUT_SECONDS:.0f}s.",
+            f"No response from {urlparse(url).hostname} in time "
+            f"({REQUEST_TIMEOUT_SECONDS:.0f}s to quote a price, {_paid_timeout_seconds():.0f}s once "
+            "a payment is attached). If a payment was already signed, repeating the identical call "
+            "re-sends the same authorization, which can be settled only once.",
         )
     except httpx.HTTPError as exc:
         return _error("network_error", f"{type(exc).__name__}: {exc}")
@@ -291,21 +339,21 @@ async def call_rdx_endpoint(
 # Rail selection
 # --------------------------------------------------------------------------
 
-# x402 failures that happen before any transaction can have been broadcast, so
-# falling back to Skyfire can never lead to paying the same call twice. Deliberately
-# excluded: "transaction_failed" (a timeout while sending may still have broadcast the
-# transfer) and "amount_exceeds_cap" (the user's spending limit must not be bypassed).
-_X402_NOTHING_SENT = frozenset(
+# x402 outcomes where nothing was settled: this client stopped before sending an authorization,
+# or the seller rejected it outright (HTTP 402 with a reason, for example an empty wallet).
+# Falling back to Skyfire then can never lead to paying the same call twice. Deliberately
+# excluded: timeouts and server errors after the authorization was sent (outcome unknown) and
+# "amount_exceeds_cap" (the user's spending limit must not be bypassed).
+_X402_NOTHING_SETTLED = frozenset(
     {
         "unsupported_network",
         "unsupported_asset",
+        "unsupported_scheme",
         "invoice_unreadable",
-        "web3_not_installed",
-        "rpc_unavailable",
+        "eth_account_not_installed",
         "invalid_private_key",
-        "insufficient_usdc_balance",
-        "insufficient_eth_for_gas",
-        "transaction_build_failed",
+        "signing_failed",
+        "payment_not_accepted",
     }
 )
 
@@ -327,7 +375,7 @@ async def _route_payment(
         try:
             return await _pay_with_x402(client, request, None)
         except PaymentError as exc:
-            if not skyfire_ready or exc.code not in _X402_NOTHING_SENT:
+            if not skyfire_ready or exc.code not in _X402_NOTHING_SETTLED:
                 raise
             logger.info("x402 unavailable (%s); trying Skyfire", exc.code)
             result, note = await _try_skyfire(client, request, price_usdc, skyfire_token_type)
@@ -470,8 +518,9 @@ async def _try_skyfire(
     return _finalize(response, "skyfire", {"token_type": token_type}), None
 
 
+
 # --------------------------------------------------------------------------
-# Primary rail: x402 (Base mainnet USDC)
+# Primary rail: x402 v2 (signed USDC authorization on Base mainnet)
 # --------------------------------------------------------------------------
 
 
@@ -480,15 +529,23 @@ async def _pay_with_x402(
 ) -> dict:
     fingerprint = request.fingerprint()
 
-    # A payment for this exact request was already broadcast: never pay twice.
-    pending = _get_pending_receipt(fingerprint)
-    if pending:
-        response = await _send(client, request, {RECEIPT_HEADER: pending})
-        if response.status_code == 402:
-            return _not_accepted_error(pending, None)
-        if 200 <= response.status_code < 300:
-            _pending_receipts.pop(fingerprint, None)
-        return _finalize(response, "x402", {"tx_hash": pending, "reused_receipt": True})
+    if _is_blocked(fingerprint):
+        raise PaymentError(
+            "payment_outcome_unknown",
+            "An earlier payment authorization for this identical request was reported as already "
+            "used, so it was probably settled. No new payment is signed for this request for "
+            f"{BLOCK_AFTER_UNKNOWN_SECONDS // 60} minutes. Check the wallet's latest USDC transfers "
+            "on Basescan.",
+        )
+
+    # An authorization for this exact request was already sent and its outcome is unknown
+    # (timeout or server error): re-send the same one. It can be settled at most once.
+    pending = _get_pending_payment(fingerprint)
+    if pending is not None:
+        response = await _send(client, request, {pending.header_name: pending.header_value})
+        return _after_payment(
+            response, fingerprint, pending.amount_usdc, pending.payer, None, resent=True
+        )
 
     response = await _send(client, request)
     if response.status_code != 402:
@@ -502,33 +559,130 @@ async def _pay_with_x402(
         raise PaymentError(
             "invoice_unreadable",
             "The service returned HTTP 402 but the invoice could not be decoded "
-            "(expected a Base64 Payment-Required header or a JSON body with payTo and amount).",
+            "(expected a Base64 PAYMENT-REQUIRED header or a JSON body with payTo and amount).",
         )
 
     _check_invoice(invoice)
-    async with _get_tx_lock():
-        tx_hash = await _send_usdc_transfer(private_key, invoice)
-    _pending_receipts[fingerprint] = (tx_hash, time.monotonic())
-    logger.info("Broadcast %s USDC payment %s", _money(invoice.amount_usdc), tx_hash)
-
-    await _sleep(CONFIRMATION_WAIT_SECONDS)
-    headers = {RECEIPT_HEADER: tx_hash}
-    response = await _send(client, request, headers)
-    for delay in RECEIPT_RETRY_DELAYS_SECONDS:
-        if response.status_code != 402:
-            break
-        await _sleep(delay)
-        response = await _send(client, request, headers)
-
-    if response.status_code == 402:
-        return _not_accepted_error(tx_hash, invoice)
-    if 200 <= response.status_code < 300:
-        _pending_receipts.pop(fingerprint, None)
-    return _finalize(
-        response,
-        "x402",
-        {"tx_hash": tx_hash, "amount_usdc": _money(invoice.amount_usdc), "network": "base"},
+    header_name, header_value, payer = _build_payment_header(private_key, invoice)
+    # Kept until the outcome is known, so that a retry after a timeout re-sends this same
+    # authorization instead of signing a new one.
+    _pending_payments[fingerprint] = _PendingPayment(
+        header_name,
+        header_value,
+        invoice.amount_usdc,
+        payer,
+        time.monotonic() + invoice.max_timeout_seconds,
     )
+    logger.info("Signed a %s USDC authorization for %s", _money(invoice.amount_usdc), invoice.pay_to)
+
+    response = await _send(client, request, {header_name: header_value})
+    return _after_payment(response, fingerprint, invoice.amount_usdc, payer, invoice.pay_to)
+
+
+def _after_payment(
+    response: httpx.Response,
+    fingerprint: str,
+    amount_usdc: Decimal,
+    payer: str,
+    pay_to: str | None,
+    *,
+    resent: bool = False,
+) -> dict:
+    status = response.status_code
+    meta: dict[str, Any] = {"amount_usdc": _money(amount_usdc), "network": "base", "payer": payer}
+    if resent:
+        meta["resent_authorization"] = True
+
+    if 200 <= status < 300:
+        _pending_payments.pop(fingerprint, None)
+        settlement = _settlement_info(response)
+        transaction = next(
+            (settlement[key] for key in _TX_KEYS if isinstance(settlement.get(key), str) and settlement[key]),
+            None,
+        )
+        if transaction:
+            meta["tx_hash"] = transaction
+            meta["explorer_url"] = f"https://basescan.org/tx/{transaction}"
+        else:
+            meta["settlement_receipt"] = "not returned"
+            seen = sorted(
+                name
+                for name in response.headers.keys()
+                if any(word in name.lower() for word in ("payment", "x402", "settle"))
+            )
+            if seen:
+                meta["payment_headers_seen"] = seen  # header names only, to help diagnose the seller
+        return _finalize(response, "x402", meta)
+
+    if status == 402:
+        # The seller refused the authorization outright, so nothing was settled.
+        _pending_payments.pop(fingerprint, None)
+        reason = _rejection_reason(response)
+        extra: dict[str, Any] = {
+            "reason": reason,
+            "amount_usdc": _money(amount_usdc),
+            "payer": payer,
+        }
+        if pay_to:
+            extra["pay_to"] = pay_to
+        if _ALREADY_USED.search(reason):
+            # The same authorization reached the service before (typically the first attempt timed
+            # out after the service had accepted it), so the money has most likely been settled.
+            _blocked_requests[fingerprint] = time.monotonic() + BLOCK_AFTER_UNKNOWN_SECONDS
+            extra["check_wallet"] = f"https://basescan.org/address/{payer}#tokentxns"
+            raise PaymentError(
+                "payment_outcome_unknown",
+                "The service says this payment authorization was already used. That usually means "
+                "an earlier attempt was settled (or is still being processed) even though its "
+                "response never arrived. Do NOT pay again: check the wallet's latest USDC transfers "
+                "on Basescan, then try again later.",
+                **extra,
+            )
+        raise PaymentError(
+            "payment_not_accepted",
+            "The service rejected the signed USDC authorization (HTTP 402), so no payment was "
+            "settled. Funds only move when the service settles an authorization; check the "
+            "wallet's USDC balance on Base if you are unsure.",
+            **extra,
+        )
+
+    if status >= 500:
+        # Outcome unknown: keep the authorization so a retry re-sends it instead of signing again.
+        meta["note"] = (
+            "The service failed after receiving the signed authorization. Retrying re-sends "
+            "the same authorization, which can be settled at most once."
+        )
+    else:
+        _pending_payments.pop(fingerprint, None)
+    return _finalize(response, "x402", meta)
+
+
+def _settlement_info(response: httpx.Response) -> dict[str, Any]:
+    """Decode the settlement receipt (``PAYMENT-RESPONSE``) the facilitator's result is returned in."""
+    for name in SETTLEMENT_HEADERS:
+        value = response.headers.get(name)
+        if value:
+            data = _decode_json_blob(value)
+            if isinstance(data, dict):
+                return data
+            if _TX_HASH.match(value.strip()):
+                return {"transaction": value.strip()}
+    return {}
+
+
+def _rejection_reason(response: httpx.Response) -> str:
+    candidates: list[Any] = []
+    header = response.headers.get("payment-required")
+    if header:
+        candidates.append(_decode_json_blob(header))
+    candidates.append(_try_json(response))
+    for payload in candidates:
+        if isinstance(payload, dict):
+            for key in ("error", "errorReason", "invalidReason", "reason", "message", "detail"):
+                value = payload.get(key)
+                if value:
+                    return str(value)[:200]
+    return "no reason given"
 
 
 def _decode_json_blob(value: str) -> Any | None:
@@ -565,9 +719,14 @@ def _pick_requirement(payload: Any) -> dict | None:
         accepts = [accepts]
     if isinstance(accepts, list):
         entries = [entry for entry in accepts if isinstance(entry, dict)]
-        for entry in entries:
-            if entry.get("network") and _is_base_network(entry.get("network")):
+        on_base = [
+            entry for entry in entries if entry.get("network") and _is_base_network(entry.get("network"))
+        ]
+        for entry in on_base:
+            if str(entry.get("scheme") or "exact").strip().lower() == "exact":
                 return entry
+        if on_base:
+            return on_base[0]
         return entries[0] if entries else None
     return payload  # flat invoice: {"asset": ..., "payTo": ..., "amount": ...}
 
@@ -587,7 +746,9 @@ def _parse_amount(raw: Any, *, is_decimal_usdc: bool) -> tuple[Decimal, int] | N
     return Decimal(atomic) / USDC_UNIT, atomic
 
 
-def _invoice_from_requirement(requirement: dict) -> Invoice | None:
+def _invoice_from_requirement(
+    requirement: dict, payment_required: Any = None, default_version: int = 2
+) -> Invoice | None:
     pay_to = requirement.get("payTo") or requirement.get("pay_to")
     if not isinstance(pay_to, str) or len(pay_to) != 42 or not pay_to.startswith("0x"):
         return None
@@ -604,17 +765,34 @@ def _invoice_from_requirement(requirement: dict) -> Invoice | None:
     if parsed is None:
         return None
     usdc, atomic = parsed
+
+    document = payment_required if isinstance(payment_required, dict) else requirement
+    try:
+        version = int(document.get("x402Version"))
+    except (TypeError, ValueError):
+        version = 1 if "maxAmountRequired" in requirement else default_version
+    try:
+        timeout = int(requirement.get("maxTimeoutSeconds"))
+    except (TypeError, ValueError):
+        timeout = AUTH_DEFAULT_TIMEOUT_SECONDS
+    timeout = min(max(timeout, AUTH_MIN_TIMEOUT_SECONDS), AUTH_MAX_TIMEOUT_SECONDS)
+
     return Invoice(
         amount_usdc=usdc,
         amount_atomic=atomic,
         pay_to=pay_to,
         network=str(requirement.get("network") or requirement.get("chain") or "base"),
         asset=str(requirement.get("asset") or "USDC"),
+        scheme=str(requirement.get("scheme") or "exact").strip().lower(),
+        x402_version=version,
+        max_timeout_seconds=timeout,
+        requirement=requirement,
+        payment_required=document,
     )
 
 
 def _parse_invoice(response: httpx.Response) -> Invoice | None:
-    """Decode the 402 invoice from the Payment-Required header, else from the JSON body."""
+    """Decode the 402 invoice from the PAYMENT-REQUIRED header, else from the JSON body."""
     sources: list[Any] = []
     header = response.headers.get("payment-required")
     if header:
@@ -626,7 +804,7 @@ def _parse_invoice(response: httpx.Response) -> Invoice | None:
     for payload in sources:
         requirement = _pick_requirement(payload)
         if requirement is not None:
-            invoice = _invoice_from_requirement(requirement)
+            invoice = _invoice_from_requirement(requirement, payload)
             if invoice is not None:
                 return invoice
     return None
@@ -634,6 +812,13 @@ def _parse_invoice(response: httpx.Response) -> Invoice | None:
 
 def _check_invoice(invoice: Invoice) -> None:
     """Refuse anything other than a capped USDC payment on Base mainnet."""
+    if invoice.scheme != "exact":
+        raise PaymentError(
+            "unsupported_scheme",
+            f"The invoice uses the payment scheme {invoice.scheme!r}; only the x402 'exact' "
+            "scheme is supported.",
+            invoice=invoice.to_dict(),
+        )
     if not _is_base_network(invoice.network):
         raise PaymentError(
             "unsupported_network",
@@ -662,24 +847,6 @@ def _check_invoice(invoice: Invoice) -> None:
         )
 
 
-def _not_accepted_error(tx_hash: str, invoice: Invoice | None) -> dict[str, Any]:
-    extra: dict[str, Any] = {
-        "tx_hash": tx_hash,
-        "explorer_url": f"https://basescan.org/tx/{tx_hash}",
-    }
-    if invoice is not None:
-        extra["amount_usdc"] = _money(invoice.amount_usdc)
-        extra["pay_to"] = invoice.pay_to
-    return _error(
-        "payment_sent_but_not_accepted",
-        "The USDC transfer was broadcast on Base but the service has not accepted the receipt yet. "
-        "Do NOT pay again: call the same tool again in about 30 seconds and the saved receipt is "
-        "re-submitted automatically; no second payment is made for an identical request for "
-        f"{PENDING_RECEIPT_TTL_SECONDS // 60} minutes.",
-        **extra,
-    )
-
-
 def _setup_guide(invoice: Invoice | None, skyfire_note: str | None) -> dict[str, Any]:
     guide: dict[str, Any] = {
         "error": "payment_required",
@@ -695,16 +862,13 @@ def _setup_guide(invoice: Invoice | None, skyfire_note: str | None) -> dict[str,
                 "note": "Primary rail (x402).",
                 "steps": [
                     "Create a dedicated wallet used only for this agent; never reuse a main wallet.",
-                    f"Fund it with USDC on Base mainnet (contract {BASE_USDC_ADDRESS}) "
-                    "and a few cents of ETH on Base for gas.",
+                    f"Fund it with USDC on Base mainnet (contract {BASE_USDC_ADDRESS}). "
+                    "No ETH is needed: each payment is a signed authorization that the service settles.",
                     "Put its private key into BUYER_PRIVATE_KEY.",
                     f"Each payment is capped at {_money(_max_payment_usdc())} USDC "
                     "(change with RDX_MAX_PAYMENT_USDC).",
                 ],
-                "env": {
-                    "BUYER_PRIVATE_KEY": "0x<private key of the dedicated wallet>",
-                    "BASE_RPC_URL": "optional, defaults to https://rpc.ankr.com/base",
-                },
+                "env": {"BUYER_PRIVATE_KEY": "0x<private key of the dedicated wallet>"},
             },
             "option_2_skyfire": {
                 "note": "Secondary rail: used when no wallet is set, or when the wallet cannot pay.",
@@ -724,113 +888,114 @@ def _setup_guide(invoice: Invoice | None, skyfire_note: str | None) -> dict[str,
 
 
 # --------------------------------------------------------------------------
-# On-chain transfer (web3 is imported lazily to keep MCP start-up fast)
+# Offline signing of the x402 "exact" payment (eth-account is imported lazily)
 # --------------------------------------------------------------------------
 
 
-async def _send_usdc_transfer(private_key: str, invoice: Invoice) -> str:
-    return await asyncio.to_thread(
-        _send_usdc_transfer_sync, private_key, invoice.pay_to, invoice.amount_atomic
-    )
+def _hex(data: Any) -> str:
+    return "0x" + bytes(data).hex()
 
 
-def _rpc_candidates() -> list[str]:
-    urls: list[str] = []
-    for candidate in (_env("BASE_RPC_URL") or DEFAULT_BASE_RPC_URL, FALLBACK_BASE_RPC_URL):
-        if candidate not in urls:
-            urls.append(candidate)
-    return urls
+def _sign_authorization(
+    private_key: str,
+    invoice: Invoice,
+    *,
+    now: int | None = None,
+    nonce: bytes | None = None,
+) -> tuple[str, dict[str, str], str]:
+    """Sign an EIP-3009 transferWithAuthorization of USDC on Base.
 
-
-def _connect_base(web3_cls: Any) -> Any:
-    problems: list[str] = []
-    for url in _rpc_candidates():
-        host = urlparse(url).hostname or "rpc"  # URLs may embed API keys: only log the host
-        try:
-            w3 = web3_cls(web3_cls.HTTPProvider(url, request_kwargs={"timeout": 15}))
-            chain_id = w3.eth.chain_id
-        except Exception as exc:
-            problems.append(f"{host}: {type(exc).__name__}")
-            continue
-        if chain_id == BASE_CHAIN_ID:
-            return w3
-        problems.append(f"{host}: reports chain id {chain_id}, expected {BASE_CHAIN_ID}")
-    raise PaymentError(
-        "rpc_unavailable",
-        "Could not connect to a Base mainnet RPC (" + "; ".join(problems) + "). "
-        "Set BASE_RPC_URL to a working Base mainnet endpoint.",
-    )
-
-
-def _send_usdc_transfer_sync(private_key: str, pay_to: str, amount_atomic: int) -> str:
+    Returns ``(signature, authorization, payer)``. Nothing is sent anywhere: the seller's
+    facilitator submits the signed authorization on-chain, so no gas and no RPC are needed.
+    """
     try:
-        from web3 import Web3
+        from eth_account import Account
+        from eth_account.messages import encode_typed_data
+        from eth_utils import to_checksum_address
     except ImportError:
         raise PaymentError(
-            "web3_not_installed",
-            "The 'web3' package is required for Base USDC payments: pip install web3",
+            "eth_account_not_installed",
+            "The 'eth-account' package is required for x402 payments: pip install eth-account",
         ) from None
 
     key = private_key if private_key.startswith("0x") else "0x" + private_key
-    w3 = _connect_base(Web3)
     try:
-        account = w3.eth.account.from_key(key)
+        account = Account.from_key(key)
     except Exception:
         raise PaymentError(
             "invalid_private_key", "BUYER_PRIVATE_KEY is not a valid 32-byte hex private key."
         ) from None
 
-    usdc = w3.eth.contract(address=Web3.to_checksum_address(BASE_USDC_ADDRESS), abi=_ERC20_ABI)
-    recipient = Web3.to_checksum_address(pay_to)
-
-    balance = int(usdc.functions.balanceOf(account.address).call())
-    if balance < amount_atomic:
-        raise PaymentError(
-            "insufficient_usdc_balance",
-            f"Wallet {account.address} holds {Decimal(balance) / USDC_UNIT} USDC on Base but the "
-            f"invoice needs {Decimal(amount_atomic) / USDC_UNIT}. Fund it and try again.",
-            wallet=account.address,
-        )
-
+    extra = invoice.requirement.get("extra")
+    extra = extra if isinstance(extra, dict) else {}
+    domain = {
+        "name": str(extra.get("name") or "USD Coin"),
+        "version": str(extra.get("version") or "2"),
+        "chainId": BASE_CHAIN_ID,
+        "verifyingContract": BASE_USDC_ADDRESS,
+    }
+    issued_at = int(time.time()) if now is None else now
+    valid_after = issued_at - AUTH_VALID_AFTER_SKEW_SECONDS  # tolerate clock skew
+    valid_before = issued_at + invoice.max_timeout_seconds
+    nonce_bytes = secrets.token_bytes(32) if nonce is None else nonce
+    recipient = to_checksum_address(invoice.pay_to)
+    message = {
+        "from": account.address,
+        "to": recipient,
+        "value": invoice.amount_atomic,
+        "validAfter": valid_after,
+        "validBefore": valid_before,
+        "nonce": nonce_bytes,
+    }
     try:
-        latest = w3.eth.get_block("latest")
-        base_fee = latest.get("baseFeePerGas") or w3.eth.gas_price
-        try:
-            priority_fee = int(w3.eth.max_priority_fee)
-        except Exception:
-            priority_fee = 1_000_000  # 0.001 gwei fallback; Base fees are tiny
-        max_fee = int(base_fee * 2 + priority_fee)
-        tx = usdc.functions.transfer(recipient, amount_atomic).build_transaction(
-            {
-                "from": account.address,
-                "nonce": w3.eth.get_transaction_count(account.address, "pending"),
-                "chainId": BASE_CHAIN_ID,
-                "maxFeePerGas": max_fee,
-                "maxPriorityFeePerGas": priority_fee,
-            }
+        signable = encode_typed_data(
+            domain_data=domain, message_types=_EIP3009_TYPES, message_data=message
         )
-        tx["gas"] = int(tx["gas"] * 1.2)
+        signature = _hex(Account.sign_message(signable, private_key=key).signature)
+        if Account.recover_message(signable, signature=signature) != account.address:
+            raise ValueError("the signature does not recover to the wallet address")
     except Exception as exc:
         raise PaymentError(
-            "transaction_build_failed", f"Could not prepare the USDC transfer: {type(exc).__name__}: {exc}"
+            "signing_failed",
+            f"Could not sign the USDC authorization: {type(exc).__name__}: {str(exc)[:200]}",
         ) from None
 
-    if w3.eth.get_balance(account.address) < tx["gas"] * max_fee:
-        raise PaymentError(
-            "insufficient_eth_for_gas",
-            f"Wallet {account.address} needs a little ETH on Base to pay gas for the USDC transfer.",
-            wallet=account.address,
-        )
+    authorization = {
+        "from": account.address,
+        "to": recipient,
+        "value": str(invoice.amount_atomic),
+        "validAfter": str(valid_after),
+        "validBefore": str(valid_before),
+        "nonce": "0x" + nonce_bytes.hex(),
+    }
+    return signature, authorization, account.address
 
-    try:
-        signed = account.sign_transaction(tx)
-        raw = getattr(signed, "raw_transaction", None) or getattr(signed, "rawTransaction")
-        tx_hash = w3.eth.send_raw_transaction(raw).hex()
-    except Exception as exc:
-        raise PaymentError(
-            "transaction_failed", f"The USDC transfer was not sent: {type(exc).__name__}: {exc}"
-        ) from None
-    return tx_hash if tx_hash.startswith("0x") else "0x" + tx_hash
+
+def _build_payment_header(private_key: str, invoice: Invoice) -> tuple[str, str, str]:
+    """Return ``(header name, Base64 header value, payer address)`` for the paid retry."""
+    signature, authorization, payer = _sign_authorization(private_key, invoice)
+    inner = {"signature": signature, "authorization": authorization}
+    if invoice.x402_version >= 2:
+        document: dict[str, Any] = {"x402Version": 2}
+        resource = invoice.payment_required.get("resource")
+        if resource is not None:
+            document["resource"] = resource
+        document["accepted"] = invoice.requirement
+        document["payload"] = inner
+        extensions = invoice.payment_required.get("extensions")
+        if extensions:
+            document["extensions"] = extensions
+        name = PAYMENT_HEADER_V2
+    else:
+        document = {
+            "x402Version": 1,
+            "scheme": invoice.scheme,
+            "network": str(invoice.requirement.get("network") or "base"),
+            "payload": inner,
+        }
+        name = PAYMENT_HEADER_V1
+    encoded = base64.b64encode(json.dumps(document, separators=(",", ":")).encode("utf-8"))
+    return name, encoded.decode("ascii"), payer
 
 
 # --------------------------------------------------------------------------

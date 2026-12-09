@@ -281,9 +281,20 @@ TOOLS: tuple[RdxTool, ...] = (
         service="sandbox",
         path="/v1/sandbox/quant",
         price_usdc=_P("0.002"),
-        summary="Quant finance calculators: Kelly Criterion, AMM slippage, compound APY and Black-Scholes.",
+        summary=(
+            "Quant finance calculators: Kelly Criterion, AMM slippage, compound APY, Black-Scholes and "
+            "binomial options, impermanent loss, value at risk and NPV/IRR."
+        ),
         freshness="Computed on demand (deterministic, no staleness).",
-        inputs="calc_type, params (object of model inputs)",
+        inputs=(
+            "calc_type and params (object). Required params: kelly_criterion win_prob, win_loss_ratio, "
+            "bankroll_usd; amm_slippage amount_in, reserve_in, reserve_out; compound_apy apr_pct, "
+            "compounds_per_year; options_black_scholes / options_binomial spot_price, strike_price, "
+            "time_to_expiry_years, risk_free_rate, volatility, option_type (call or put); "
+            "impermanent_loss price_ratio; value_at_risk portfolio_value_usd and exactly one of "
+            "daily_volatility_pct or annual_volatility_pct; npv_irr cash_flows, discount_rate_pct. "
+            "_pct inputs are percentages (12 = 12%); option rate and volatility are decimals (0.05 = 5%)"
+        ),
         method="POST",
     ),
     RdxTool(
