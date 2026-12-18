@@ -13,3 +13,11 @@ dist/
 # mcp-publisher binary and its saved login tokens
 mcp-publisher*
 .mcpregistry_*
+
+# local tools, not part of the package
+awesome-mcp-servers/
+lhm.plugin.json
+x402_*.py
+dist/
+mcp-publisher.exe
+.mcpregistry_*
