@@ -27,6 +27,9 @@ ENV_VARS = (
     "RDX_SKYFIRE_SERVICE_IDS",
     "RDX_ALLOW_CUSTOM_HOSTS",
     "SKYFIRE_API_BASE",
+    "RDX_API_KEY",
+    "RDX_MAX_RESPONSE_BYTES",
+    "RDX_PERSIST_PAYMENTS",
 )
 
 
@@ -35,9 +38,11 @@ def run(coro):
 
 
 @pytest.fixture(autouse=True)
-def clean_state(monkeypatch):
+def clean_state(monkeypatch, tmp_path):
     for name in ENV_VARS:
         monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("RDX_STATE_DIR", str(tmp_path))  # never the real ~/.cache during tests
+    monkeypatch.setattr(payment, "_state_loaded", True)
     payment._pending_payments.clear()
     payment._blocked_requests.clear()
 
@@ -231,11 +236,14 @@ def test_json_body_invoice_fallback_with_v1_field_names(monkeypatch):
     assert result["invoice"]["amount_usdc"] == "0.02"
 
 
-def test_decimal_amount_string_is_treated_as_usdc(monkeypatch):
-    install(monkeypatch, lambda request: invoice_response(amount="0.01"))
-    result = run(payment.call_rdx_endpoint(URL))
-
-    assert result["invoice"]["amount_usdc"] == "0.01"
+def test_decimal_amount_is_refused_not_guessed(monkeypatch):
+    """x402 amounts are integer atomic units (x402-conformance K13): "0.01" is not read as USDC any more."""
+    monkeypatch.setenv("BUYER_PRIVATE_KEY", KEY)
+    signed = install_signing(monkeypatch)
+    for amount in ("0.01", "1e4", "+5"):
+        install(monkeypatch, lambda request, amount=amount: invoice_response(amount=amount))
+        assert run(payment.call_rdx_endpoint(URL))["error"] == "invoice_unreadable"
+    assert signed == []
 
 
 def test_exact_requirement_on_base_is_preferred(monkeypatch):
@@ -645,21 +653,21 @@ def test_already_used_authorization_is_an_unknown_outcome_never_a_fallback(monke
 
 
 def test_a_block_expires_and_other_requests_are_not_blocked(monkeypatch):
-    payment._blocked_requests["k"] = time.monotonic() - 1
+    payment._blocked_requests["k"] = time.time() - 1
     assert payment._is_blocked("k") is False
     assert "k" not in payment._blocked_requests
 
     monkeypatch.setenv("BUYER_PRIVATE_KEY", KEY)
     install_signing(monkeypatch)
     other = payment._Request("GET", URL, {"a": 1}, None).fingerprint()
-    payment._blocked_requests[other] = time.monotonic() + 600
+    payment._blocked_requests[other] = time.time() + 600
     install(monkeypatch, lambda request: settled() if request.headers.get("PAYMENT-SIGNATURE") else invoice_response())
     assert run(payment.call_rdx_endpoint(URL))["ok"] is True  # different parameters: not blocked
 
 
 def test_expired_pending_authorization_is_dropped():
     payment._pending_payments["k"] = payment._PendingPayment(
-        "PAYMENT-SIGNATURE", "v", Decimal("0.01"), PAYER, time.monotonic() - 1
+        "PAYMENT-SIGNATURE", "v", Decimal("0.01"), PAYER, time.time() - 1
     )
     assert payment._get_pending_payment("k") is None
     assert "k" not in payment._pending_payments
@@ -1125,3 +1133,174 @@ def test_skyfire_request_also_gets_the_paid_timeout(monkeypatch):
     install(monkeypatch, handler)
     assert run(payment.call_rdx_endpoint(URL, price_usdc="0.001"))["btc"] == 1
     assert seen["read"] == 55.0
+
+
+# --------------------------------------------------------------------------
+# 2.4.0: API key rail, and the hardening asked by the x402-conformance report (2026-12-15)
+# --------------------------------------------------------------------------
+
+API_KEY = "rdx_live_test-key-0123456789"
+
+
+def test_api_key_is_tried_first_and_nothing_is_signed(monkeypatch):
+    monkeypatch.setenv("RDX_API_KEY", API_KEY)
+    monkeypatch.setenv("BUYER_PRIVATE_KEY", KEY)
+    signed = install_signing(monkeypatch)
+    seen = []
+
+    def handler(request):
+        seen.append(dict(request.headers))
+        return httpx.Response(200, json={"ok": True}, headers={"X-Payment-Gateway": "api-key", "X-Credit-Remaining-USDC": "4.95"})
+
+    install(monkeypatch, handler)
+    result = run(payment.call_rdx_endpoint(URL))
+    assert result["ok"] is True and signed == [] and len(seen) == 1
+    assert seen[0]["x-api-key"] == API_KEY
+    assert result["_rdx_payment"] == {"protocol": "api_key", "gateway": "api-key", "credit_remaining_usdc": "4.95"}
+    assert payment.payment_status()["primary_rail"] == "api_key"
+    assert payment.payment_status()["fallback_rail"] == "x402"
+
+
+def test_service_without_key_support_reuses_its_402_for_x402(monkeypatch):
+    monkeypatch.setenv("RDX_API_KEY", API_KEY)
+    monkeypatch.setenv("BUYER_PRIVATE_KEY", KEY)
+    install_signing(monkeypatch)
+    seen = []
+
+    def handler(request):
+        seen.append(request)
+        return settled() if request.headers.get("PAYMENT-SIGNATURE") else invoice_response()
+
+    install(monkeypatch, handler)
+    result = run(payment.call_rdx_endpoint(URL))
+    assert result["ok"] is True and result["_rdx_payment"]["protocol"] == "x402"
+    assert len(seen) == 2  # the keyed request's 402 is the challenge: no third, unpaid request
+    assert "x-api-key" not in seen[1].headers  # the paid retry carries the payment only
+
+
+def test_key_without_credit_falls_back_to_x402(monkeypatch):
+    monkeypatch.setenv("RDX_API_KEY", API_KEY)
+    monkeypatch.setenv("BUYER_PRIVATE_KEY", KEY)
+    install_signing(monkeypatch)
+
+    def handler(request):
+        if request.headers.get("x-api-key"):
+            return httpx.Response(402, json={"status": "error", "error": {"code": "insufficient_credit"}})
+        return settled() if request.headers.get("PAYMENT-SIGNATURE") else invoice_response()
+
+    install(monkeypatch, handler)
+    assert run(payment.call_rdx_endpoint(URL))["_rdx_payment"]["protocol"] == "x402"
+
+
+def test_rejected_key_with_no_other_rail_explains(monkeypatch):
+    monkeypatch.setenv("RDX_API_KEY", API_KEY)
+    install(monkeypatch, lambda request: httpx.Response(401, json={"status": "error", "error": {"code": "invalid_api_key"}}))
+    result = run(payment.call_rdx_endpoint(URL))
+    assert result["error"] == "api_key_rejected" and API_KEY not in json.dumps(result)
+
+
+def test_key_errors_from_the_route_are_returned_not_paid_around(monkeypatch):
+    monkeypatch.setenv("RDX_API_KEY", API_KEY)
+    monkeypatch.setenv("BUYER_PRIVATE_KEY", KEY)
+    signed = install_signing(monkeypatch)
+    install(monkeypatch, lambda request: httpx.Response(503, json={"error": "feed_not_ready"}))
+    result = run(payment.call_rdx_endpoint(URL))
+    assert result["error"] == "http_error" and result["status_code"] == 503 and signed == []
+
+
+def test_key_is_never_sent_to_a_custom_host(monkeypatch):
+    monkeypatch.setenv("RDX_API_KEY", API_KEY)
+    monkeypatch.setenv("RDX_ALLOW_CUSTOM_HOSTS", "1")
+    seen = []
+    install(monkeypatch, lambda request: seen.append(request) or httpx.Response(200, json={"ok": True}))
+    run(payment.call_rdx_endpoint("https://example.test/v1/x"))
+    assert seen and "x-api-key" not in seen[0].headers
+
+
+def test_offer_for_another_resource_is_refused(monkeypatch):
+    """K7: an offer whose resource.url names another path is not signed."""
+    monkeypatch.setenv("BUYER_PRIVATE_KEY", KEY)
+    signed = install_signing(monkeypatch)
+    other = {"url": "https://pulse.rdxdata.xyz/v1/other", "mimeType": "application/json"}
+    install(monkeypatch, lambda request: invoice_response(resource=other))
+    assert run(payment.call_rdx_endpoint(URL))["error"] == "resource_mismatch"
+    attacker = {"url": "https://evil.example/v1/pulse/market"}
+    install(monkeypatch, lambda request: invoice_response(resource=attacker))
+    assert run(payment.call_rdx_endpoint(URL))["error"] == "resource_mismatch"
+    assert signed == []
+
+
+def test_resource_on_a_sibling_rdx_host_and_with_a_query_is_accepted(monkeypatch):
+    monkeypatch.setenv("BUYER_PRIVATE_KEY", KEY)
+    install_signing(monkeypatch)
+    sibling = {"url": "https://depin.rdxdata.xyz/v1/pulse/market"}  # compute.* is served by depin.*
+    install(monkeypatch, lambda request: settled() if request.headers.get("PAYMENT-SIGNATURE") else invoice_response(resource=sibling))
+    assert run(payment.call_rdx_endpoint(URL, params={"a": "1"}))["ok"] is True
+
+
+def test_200_carrying_a_payment_request_is_an_error(monkeypatch):
+    """K8: a misconfigured paywall that answers 200 with a PaymentRequired object is not handed over as data."""
+    body = {"x402Version": 2, "accepts": [{"scheme": "exact", "amount": "10000"}]}
+    install(monkeypatch, lambda request: httpx.Response(200, json=body, headers={"Payment-Required": b64(body)}))
+    assert run(payment.call_rdx_endpoint(URL))["error"] == "unexpected_paywall"
+
+
+def test_cheapest_payable_offer_is_taken(monkeypatch):
+    """K9b: a dearer tier listed first no longer makes a payable call fail."""
+    monkeypatch.setenv("BUYER_PRIVATE_KEY", KEY)
+    signed = install_signing(monkeypatch)
+    offers = {"x402Version": 2, "accepts": [
+        {"scheme": "exact", "network": "eip155:8453", "amount": "300000", "asset": payment.BASE_USDC_ADDRESS, "payTo": PAY_TO},
+        {"scheme": "exact", "network": "eip155:8453", "amount": "10000", "asset": payment.BASE_USDC_ADDRESS, "payTo": PAY_TO},
+    ]}
+    install(monkeypatch, lambda request: settled() if request.headers.get("PAYMENT-SIGNATURE")
+            else httpx.Response(402, headers={"Payment-Required": b64(offers)}, json={}))
+    assert run(payment.call_rdx_endpoint(URL))["ok"] is True
+    assert [invoice.amount_atomic for invoice in signed] == [10000]
+
+
+def test_unknown_outcome_survives_a_restart(monkeypatch, tmp_path):
+    """The authorization of a timed-out paid call is re-sent after a restart instead of a new one being signed."""
+    monkeypatch.setenv("BUYER_PRIVATE_KEY", KEY)
+    signed = install_signing(monkeypatch)
+    calls = {"n": 0}
+
+    def handler(request):
+        if not request.headers.get("PAYMENT-SIGNATURE"):
+            return invoice_response(max_timeout=300)
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise httpx.ReadTimeout("slow", request=request)
+        return settled()
+
+    install(monkeypatch, handler)
+    assert run(payment.call_rdx_endpoint(URL))["error"] == "timeout"
+    stored = json.loads((tmp_path / payment.STATE_FILE).read_text())
+    assert len(stored["pending"]) == 1
+    assert oct((tmp_path / payment.STATE_FILE).stat().st_mode & 0o777) == "0o600"
+
+    payment._pending_payments.clear()  # "restart": memory is gone, the file is not
+    monkeypatch.setattr(payment, "_state_loaded", False)
+    result = run(payment.call_rdx_endpoint(URL))
+    assert result["ok"] is True and result["_rdx_payment"]["resent_authorization"] is True
+    assert len(signed) == 1  # still only one authorization ever signed
+    assert json.loads((tmp_path / payment.STATE_FILE).read_text())["pending"] == {}
+
+
+def test_damaged_state_file_is_ignored(monkeypatch, tmp_path):
+    (tmp_path / payment.STATE_FILE).write_text("{not json")
+    monkeypatch.setattr(payment, "_state_loaded", False)
+    assert payment._get_pending_payment("x") is None
+
+
+def test_state_can_be_kept_in_memory_only(monkeypatch, tmp_path):
+    monkeypatch.setenv("RDX_PERSIST_PAYMENTS", "0")
+    payment._block("fp")
+    assert not (tmp_path / payment.STATE_FILE).exists() and payment._is_blocked("fp")
+
+
+def test_oversized_answer_is_not_handed_over(monkeypatch):
+    monkeypatch.setenv("RDX_MAX_RESPONSE_BYTES", "10000")
+    install(monkeypatch, lambda request: httpx.Response(200, json={"rows": ["x" * 100] * 500}))
+    result = run(payment.call_rdx_endpoint(URL))
+    assert result["error"] == "response_too_large" and len(result["preview"]) <= 500

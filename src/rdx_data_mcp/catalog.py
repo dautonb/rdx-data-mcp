@@ -150,8 +150,8 @@ TOOLS: tuple[RdxTool, ...] = (
         path="/v1/markets/prediction-trends",
         price_usdc=_P("0.05"),
         summary="Matched Polymarket vs Kalshi events with price spreads.",
-        freshness="Cached near-real-time snapshot; pass refresh=true to force a fresh pull.",
-        inputs="refresh (optional bool)",
+        freshness="Cached near-real-time snapshot; pass refresh=true to re-price the matched pairs.",
+        inputs="refresh (optional bool), include_pairs (optional bool: every verified match, not only arbitrage)",
     ),
     RdxTool(
         name="get_rwa_premium_analytics",
@@ -180,13 +180,19 @@ TOOLS: tuple[RdxTool, ...] = (
         category=MARKET,
         service="funding",
         path="/v1/funding/arbitrage",
-        price_usdc=_P("0.10"),
+        price_usdc=_P("0.05"),
         summary=(
-            "BTC/ETH/SOL perpetual funding-rate spreads across Binance, Hyperliquid and dYdX, "
-            "net of fees over a holding period."
+            "Ranked cross-venue perpetual funding-rate arbitrage for ~120 coins on Binance, Bybit, OKX, Bitget, "
+            "Gate, Hyperliquid and dYdX: net of fees and adverse basis, history-checked signal, risk flags, "
+            "contract symbol and next funding per leg, plus a weak-signal watchlist."
         ),
-        freshness="Near-real-time snapshot; see the timestamp in the response.",
-        inputs="fee_bps (float, default 0.0), hold_hours (int, default 8)",
+        freshness="Refreshed about every 15 minutes; see generated_at in the response.",
+        inputs=(
+            "all optional: limit (1-50, default 10), coins (CSV tickers), venues (CSV, 2+ of binance, bybit, okx, "
+            "bitget, gate, hyperliquid, dydx), min_apr, fee_bps (0-100 per fill, default venue VIP0 taker), "
+            "hold_hours (1-720, default 72), watchlist (0-20, default 3), include (markets, data, legs, venues, "
+            "units or all)"
+        ),
     ),
     RdxTool(
         name="get_expired_domains_alpha",
@@ -293,7 +299,8 @@ TOOLS: tuple[RdxTool, ...] = (
             "time_to_expiry_years, risk_free_rate, volatility, option_type (call or put); "
             "impermanent_loss price_ratio; value_at_risk portfolio_value_usd and exactly one of "
             "daily_volatility_pct or annual_volatility_pct; npv_irr cash_flows, discount_rate_pct. "
-            "_pct inputs are percentages (12 = 12%); option rate and volatility are decimals (0.05 = 5%)"
+            "_pct inputs are percentages (12 = 12%); option rate and volatility are decimals (0.05 = 5%). "
+            "Also (inputs: free GET https://sandbox.rdxdata.xyz/v1/calc-types): options_implied_volatility, perp_liquidation_price, position_sizing, loan_amortization, portfolio_metrics, concentrated_liquidity, stableswap_slippage."
         ),
         method="POST",
     ),
@@ -349,7 +356,7 @@ TOOLS: tuple[RdxTool, ...] = (
             "from any public PDF URL (15 MB limit)."
         ),
         freshness="Fetched and parsed on demand; results may be cached for up to 24 hours per URL.",
-        inputs="url: public PDF address, max_pages (int, default 30, range 1-200)",
+        inputs="url: public PDF address, max_pages (int, default 30, range 1-100)",
     ),
     # --- Commodities & Travel ---------------------------------------------
     RdxTool(

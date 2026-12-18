@@ -4,15 +4,40 @@
 
 An [MCP](https://modelcontextprotocol.io) server that gives autonomous AI agents (Claude Code, Claude Desktop, Cursor, Windsurf, OpenAI Agents) one tool gateway to the **RDX Data Network** at [rdxdata.xyz](https://rdxdata.xyz): live crypto and macro data, Web3 security, web utilities, commodities and travel.
 
-Agents discover the tools for free, then pay per call (from **$0.001 to $0.10 USDC**) with no human in the loop. Payment is settled under the hood through either rail:
+Agents discover the tools for free, then pay per call (from **$0.001 to $0.05 USDC**) with no human in the loop. Payment is settled under the hood through either rail:
 
-- **Coinbase x402 v2 / AgentCash (primary)**: set `BUYER_PRIVATE_KEY`. Pays in USDC on Base mainnet.
+- **RDX API key (prepaid credit)**: set `RDX_API_KEY` (`rdx_live_...`). No wallet, nothing signed per call; meant for AI-agent tool platforms (Composio, Arcade.dev, LangChain tools) and teams that prefer a key. Tried first; services that do not take keys yet fall through to the rails below.
+- **Coinbase x402 v2 / AgentCash**: set `BUYER_PRIVATE_KEY`. Pays in USDC on Base mainnet.
 - **Skyfire (secondary)**: set `SKYFIRE_API_KEY`. Supports `kya` (free preview), `pay` and `kya-pay` tokens. Used when no wallet is set, or when the wallet cannot pay.
 
 > **25 paid tools across 23 `*.rdxdata.xyz` services, plus 1 free discovery tool** (`list_rdx_catalog`).
 > Two services expose two tools each: `sandbox` (math + quant) and `macro-fx` (FX rates + conversion).
 
 ## What's new
+
+**2.5.0**: **`get_funding_rate_arbitrage` follows the funding service 2.3.0** (price now **$0.05**, was $0.10).
+* New optional inputs: `limit` (1-50), `coins`, `venues` (the ones you trade on, re-ranked), `min_apr`, `watchlist`
+  (0-20 weak-signal rows) and `include` (markets, data, legs, venues, units, all).
+* Fixed: the tool no longer sends `fee_bps=0` and `hold_hours=8` when the agent leaves them out, which priced every
+  opportunity with zero fees. Left out, the service uses each venue's VIP0 taker fee and a 72 h horizon.
+  `fee_bps` is per fill (0-100), as the service defines it.
+* The answer now covers ~120 coins on 7 venues, with risk flags, history-checked signals, adverse basis in `net_pct`,
+  and each leg's contract symbol and next funding.
+
+**2.4.0**: **API key rail and hardening from an external x402 conformance review** (Optitransfer, x402-conformance
+v1.7.0, 15 December 2026).
+* `RDX_API_KEY` pays from prepaid credit with an `X-API-Key` header, with no wallet. When a service answers its 402
+  anyway (it does not take keys yet), that same 402 is paid on-chain without an extra request. The key is never sent
+  outside `*.rdxdata.xyz`.
+* The client now refuses an offer whose `resource.url` names another path, and reports a 200 that is really a payment
+  request as `unexpected_paywall` instead of data.
+* It takes the cheapest Base USDC offer within the cap, and refuses decimal amounts: x402 amounts are integer atomic
+  units.
+* Unknown-outcome authorizations are kept on disk until they expire (`RDX_STATE_DIR`), so a restarted server re-sends
+  the same one instead of signing a second.
+* Answers above 5 MB (`RDX_MAX_RESPONSE_BYTES`) are not passed to the agent whole.
+* `get_prediction_market_arbitrage` gains `include_pairs`. `parse_remote_pdf_document` now caps `max_pages` at 100,
+  the service's own limit. `calculate_quant_finance_model` lists the sandbox's 7 newer calculators.
 
 **2.3.0**: **x402 payments now follow the real x402 v2 protocol.** Versions 2.2.0 and earlier sent a plain USDC transfer and a transaction hash in an `X-402-Payment-Receipt` header; that is not part of x402, and the RDX services do not accept it, so a wallet could be debited without getting data. Now the wallet only **signs** an EIP-3009 `transferWithAuthorization` offline and sends it in the `PAYMENT-SIGNATURE` header; the service's facilitator verifies and settles it on Base. Consequences: **no ETH for gas and no RPC endpoint are needed any more** (`BASE_RPC_URL` is gone, `web3` is replaced by the lighter `eth-account`), funds move only when the service settles the authorization (a rejected payment costs nothing), and a signed authorization can be settled at most once, so retrying can never pay twice. If you used 2.2.0 with `BUYER_PRIVATE_KEY`, upgrade.
 
@@ -42,7 +67,7 @@ Agents discover the tools for free, then pay per call (from **$0.001 to $0.10 US
 | `get_prediction_market_arbitrage` | `predict` | $0.05 | Polymarket vs Kalshi matched-event spreads |
 | `get_rwa_premium_analytics` | `rwa` | $0.05 | Ondo / PAXG NAV premium or discount and liquidity |
 | `get_dex_stablecoin_arbitrage` | `dex` | $0.05 | Cross-chain USDC/USDT de-pegs and DEX routes |
-| `get_funding_rate_arbitrage` | `funding` | $0.10 | BTC/ETH/SOL perp funding spreads (Binance, Hyperliquid, dYdX) |
+| `get_funding_rate_arbitrage` | `funding` | $0.05 | Cross-venue perp funding arbitrage, ~120 coins on 7 venues (Binance, Bybit, OKX, Bitget, Gate, Hyperliquid, dYdX), net of fees and basis, risk flags |
 
 ### Web3 Security & Infrastructure
 
@@ -99,7 +124,7 @@ pip install rdx-data-mcp
 rdx-data-mcp
 ```
 
-Python 3.10+. Set `BUYER_PRIVATE_KEY` (Base USDC wallet, primary rail), `SKYFIRE_API_KEY` (secondary rail), or both (the wallet is used first). Blank values are treated as unset.
+Python 3.10+. Set `RDX_API_KEY` (prepaid key), `BUYER_PRIVATE_KEY` (Base USDC wallet), `SKYFIRE_API_KEY`, or any combination (key first, then the wallet, then Skyfire). Blank values are treated as unset.
 
 ### Claude Desktop
 
@@ -229,8 +254,7 @@ Every call is priced in USDC. There is no subscription.
 | $0.01 | `parse_remote_pdf_document`, `verify_citation_or_url`, `check_product_price_and_stock`, `score_web3_wallet_intelligence`, `get_cross_chain_gas_and_mev_oracle`, `get_llm_cost_routing_recommendations`, `get_global_coffee_commodities` |
 | $0.02 | `audit_smart_contract_security`, `get_depin_gpu_compute_prices`, `get_expired_domains_alpha` |
 | $0.03 | `get_social_sentiment_velocity`, `get_web3_grants_and_airdrop_alpha` |
-| $0.05 | `get_prediction_market_arbitrage`, `get_rwa_premium_analytics`, `get_dex_stablecoin_arbitrage`, `get_travel_flash_deals` |
-| $0.10 | `get_funding_rate_arbitrage` |
+| $0.05 | `get_prediction_market_arbitrage`, `get_rwa_premium_analytics`, `get_dex_stablecoin_arbitrage`, `get_travel_flash_deals`, `get_funding_rate_arbitrage` |
 
 ### Free `kya` preview tier
 
@@ -256,6 +280,7 @@ Skyfire tokens for services listed in the Skyfire Directory need the seller's se
 
 ## How payment works
 
+0. With `RDX_API_KEY` set, the request first carries `X-API-Key`. A service that takes keys answers with the data and `X-Credit-Remaining-USDC` (shown as `_rdx_payment.credit_remaining_usdc`); errors are not charged. If it answers with an x402 402 (no key support yet), or the key is refused or out of credit and another rail is set, the steps below continue, reusing that 402.
 1. The request is sent without credentials. If the service answers HTTP 402, the payment requirements (`scheme`, `network`, `asset`, `payTo`, `amount`) are decoded from the Base64 `PAYMENT-REQUIRED` header, or from the JSON body.
 2. With `BUYER_PRIVATE_KEY` (primary rail, x402 v2 `exact` scheme): the wallet signs an EIP-3009 `transferWithAuthorization` for exactly that amount of USDC on Base (chain id 8453) and the identical request is retried with the signed payload in the `PAYMENT-SIGNATURE` header (`X-PAYMENT` for x402 v1 sellers). Nothing is broadcast by this server. The service's facilitator verifies the signature and settles the transfer on-chain, and the settlement transaction hash comes back in the `PAYMENT-RESPONSE` header.
 3. If x402 cannot complete and **nothing was settled** (unsupported network, asset or scheme, unreadable invoice, or the service rejected the authorization, for example because the wallet holds no USDC) and `SKYFIRE_API_KEY` is set, a Skyfire token is used instead. Skyfire is never tried when the outcome is unknown (a timeout or server error after the authorization was sent), and never to get around the spending cap.
@@ -271,6 +296,9 @@ An autonomous wallet needs guard rails, so these are built in:
 - Only `https://*.rdxdata.xyz` is ever called or paid.
 - Only **USDC on Base mainnet** is ever authorized. Testnet, other-asset or non-`exact` invoices are refused.
 - Each payment is capped at **0.25 USDC** by default (`RDX_MAX_PAYMENT_USDC`). Larger invoices are refused and nothing is paid.
+- An offer for another address than the one called (`resource.url` with another path, or a host outside `rdxdata.xyz`) is refused, and so is an amount that is not an integer number of atomic units. With several offers, the cheapest Base USDC one is taken.
+- A signed authorization whose outcome is unknown is stored (mode 600) in `RDX_STATE_DIR` until it expires, so even after a restart an identical retry re-sends it instead of signing a new one. Set `RDX_PERSIST_PAYMENTS=0` to keep it in memory only.
+- `RDX_API_KEY` is only ever sent to `*.rdxdata.xyz`, even with `RDX_ALLOW_CUSTOM_HOSTS`.
 - Each authorization has a random nonce and a short validity window (the service's `maxTimeoutSeconds`, 30 to 900 seconds), and is signed only for the amount the service asked.
 - Private keys and Skyfire keys are never logged or returned in results. Logs go to stderr.
 - Tool inputs are validated before any request is made.
@@ -283,7 +311,11 @@ Use a wallet that holds only what you are willing to spend.
 |---|---|---|
 | `SKYFIRE_API_KEY` | unset | Skyfire Buyer agent API key (secondary payment rail) |
 | `BUYER_PRIVATE_KEY` | unset | Hex private key of a Base wallet holding USDC (primary payment rail; signs offline, no ETH or RPC needed) |
+| `RDX_API_KEY` | unset | RDX key `rdx_live_...` with prepaid credit, tried before the on-chain rails |
 | `RDX_MAX_PAYMENT_USDC` | `0.25` | Per-call payment cap |
+| `RDX_STATE_DIR` | `~/.cache/rdx-data-mcp` (`%LOCALAPPDATA%\rdx-data-mcp` on Windows) | Where unknown-outcome authorizations are kept until they expire |
+| `RDX_PERSIST_PAYMENTS` | `1` | `0` keeps them in memory only |
+| `RDX_MAX_RESPONSE_BYTES` | `5000000` | Larger answers are returned as `response_too_large` with a preview |
 | `RDX_PAID_TIMEOUT_SECONDS` | `55` | How long a request that carries a payment waits for the answer (10 to 120) |
 | `RDX_SKYFIRE_TOKEN_TYPE` | auto | Force `kya`, `pay` or `kya-pay` for every call |
 | `RDX_SKYFIRE_SERVICE_IDS` | unset | JSON map of sub-domain to Skyfire seller service ID |

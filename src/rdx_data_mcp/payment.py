@@ -20,9 +20,21 @@ no USDC). It is never used when the outcome is unknown (timeout or server error 
 the authorization was sent). With neither rail usable, a structured guide describing
 how to enable payments is returned.
 
+API key (since 2.4.0) - with ``RDX_API_KEY`` set (a ``rdx_live_...`` key with prepaid
+credit, for AI-agent tool platforms such as Composio, Arcade.dev or LangChain tools), the
+first request carries ``X-API-Key`` and nothing is signed. If the service does not take
+keys yet (it answers with an x402 402) or the key has no credit left, the call continues
+on the rails above with that same 402. The key is only ever sent to https://*.rdxdata.xyz,
+even when RDX_ALLOW_CUSTOM_HOSTS is set.
+
 Safety rails for an autonomous wallet: only https://*.rdxdata.xyz is ever paid, only
 USDC on Base mainnet is ever authorized, and no single payment may exceed
-``RDX_MAX_PAYMENT_USDC`` (default 0.25). Secrets are never logged or returned.
+``RDX_MAX_PAYMENT_USDC`` (default 0.25). An offer whose ``resource.url`` names another
+address than the one called is refused, amounts must be integer atomic units, and the
+cheapest Base USDC offer within the cap is the one taken. Signed authorizations whose
+outcome is unknown are kept on disk (``RDX_STATE_DIR``) until they expire, so a
+restarted server re-sends the same authorization instead of signing a second one.
+Secrets are never logged or returned.
 """
 
 from __future__ import annotations
@@ -78,6 +90,10 @@ AUTH_VALID_AFTER_SKEW_SECONDS = 600
 BLOCK_AFTER_UNKNOWN_SECONDS = 600
 DEFAULT_MAX_PAYMENT_USDC = Decimal("0.25")
 MAX_TEXT_CHARS = 200_000
+DEFAULT_MAX_RESPONSE_BYTES = 5_000_000  # RDX_MAX_RESPONSE_BYTES: larger answers are not handed to the agent whole
+API_KEY_HEADER = "X-API-Key"
+API_KEY_ENV = "RDX_API_KEY"
+STATE_FILE = "payments-state.json"
 
 # EIP-712 type of USDC's EIP-3009 transferWithAuthorization (the x402 "exact" scheme on EVM).
 _EIP3009_TYPES = {
@@ -147,21 +163,28 @@ def payment_status() -> dict[str, Any]:
     """Which payment rails are configured (never reveals secrets)."""
     skyfire = bool(_env("SKYFIRE_API_KEY"))
     wallet = bool(_env("BUYER_PRIVATE_KEY"))
+    api_key = bool(_env(API_KEY_ENV))
+    onchain = "x402" if wallet else ("skyfire" if skyfire else None)
     return {
+        "api_key_configured": api_key,
         "skyfire_configured": skyfire,
         "x402_base_usdc_configured": wallet,
-        "primary_rail": "x402" if wallet else ("skyfire" if skyfire else None),
-        "fallback_rail": "skyfire" if (wallet and skyfire) else None,
+        "primary_rail": "api_key" if api_key else onchain,
+        "fallback_rail": onchain if api_key else ("skyfire" if (wallet and skyfire) else None),
         "max_payment_usdc_per_call": _money(_max_payment_usdc()),
     }
+
+
+def _is_rdx_host(url: str) -> bool:
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    return parsed.scheme == "https" and (host == ROOT_DOMAIN or host.endswith("." + ROOT_DOMAIN))
 
 
 def _host_allowed(url: str) -> bool:
     if (_env("RDX_ALLOW_CUSTOM_HOSTS") or "").lower() in {"1", "true", "yes"}:
         return True
-    parsed = urlparse(url)
-    host = (parsed.hostname or "").lower()
-    return parsed.scheme == "https" and (host == ROOT_DOMAIN or host.endswith("." + ROOT_DOMAIN))
+    return _is_rdx_host(url)
 
 
 @dataclass(frozen=True)
@@ -207,7 +230,7 @@ class _PendingPayment:
     header_value: str
     amount_usdc: Decimal
     payer: str
-    expires: float  # time.monotonic() deadline: the authorization's validity window
+    expires: float  # time.time() deadline: the authorization's validity window (wall clock, so it can be stored)
 
 
 # Signed authorizations whose outcome is unknown (timeout or server error), keyed by request
@@ -224,22 +247,113 @@ _TX_HASH = re.compile(r"^0x[0-9a-fA-F]{64}$")
 _TX_KEYS = ("transaction", "txHash", "transactionHash", "tx_hash", "transaction_hash")
 
 
+_state_loaded = False
+
+
+def _state_path() -> str | None:
+    """Where unknown-outcome authorizations are kept across restarts (None = memory only)."""
+    if (_env("RDX_PERSIST_PAYMENTS") or "1").lower() in {"0", "false", "no"}:
+        return None
+    base = _env("RDX_STATE_DIR")
+    if base is None:
+        root = os.environ.get("LOCALAPPDATA") if os.name == "nt" else None
+        base = os.path.join(root, "rdx-data-mcp") if root else os.path.join(os.path.expanduser("~"), ".cache", "rdx-data-mcp")
+    return os.path.join(base, STATE_FILE)
+
+
+def _load_state() -> None:
+    """Read the stored entries once per process; expired ones are dropped."""
+    global _state_loaded
+    if _state_loaded:
+        return
+    _state_loaded = True
+    path = _state_path()
+    if not path or not os.path.exists(path):
+        return
+    try:
+        with open(path, encoding="utf-8") as handle:
+            data = json.load(handle)
+        now = time.time()
+        for fingerprint, item in (data.get("pending") or {}).items():
+            if float(item["expires"]) > now and fingerprint not in _pending_payments:
+                _pending_payments[fingerprint] = _PendingPayment(
+                    item["header_name"], item["header_value"], Decimal(item["amount_usdc"]), item["payer"], float(item["expires"])
+                )
+        for fingerprint, deadline in (data.get("blocked") or {}).items():
+            if float(deadline) > now:
+                _blocked_requests.setdefault(fingerprint, float(deadline))
+    except Exception:  # a damaged file must never stop a call; it is rewritten on the next change
+        logger.warning("Ignoring unreadable payment state file %s", path)
+
+
+def _save_state() -> None:
+    path = _state_path()
+    if not path:
+        return
+    now = time.time()
+    data = {
+        "note": "rdx-data-mcp: signed payment authorizations whose outcome is unknown; kept until they expire",
+        "pending": {
+            fingerprint: {
+                "header_name": entry.header_name,
+                "header_value": entry.header_value,
+                "amount_usdc": str(entry.amount_usdc),
+                "payer": entry.payer,
+                "expires": entry.expires,
+            }
+            for fingerprint, entry in _pending_payments.items()
+            if entry.expires > now
+        },
+        "blocked": {fingerprint: deadline for fingerprint, deadline in _blocked_requests.items() if deadline > now},
+    }
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        temporary = f"{path}.{os.getpid()}.tmp"
+        descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            json.dump(data, handle)
+        os.replace(temporary, path)
+    except OSError:
+        logger.warning("Could not write the payment state file %s; keeping it in memory only", path)
+
+
+def _remember_pending(fingerprint: str, entry: _PendingPayment) -> None:
+    _load_state()
+    _pending_payments[fingerprint] = entry
+    _save_state()
+
+
+def _forget_pending(fingerprint: str) -> None:
+    _load_state()
+    if _pending_payments.pop(fingerprint, None) is not None:
+        _save_state()
+
+
+def _block(fingerprint: str) -> None:
+    _load_state()
+    _blocked_requests[fingerprint] = time.time() + BLOCK_AFTER_UNKNOWN_SECONDS
+    _save_state()
+
+
 def _is_blocked(fingerprint: str) -> bool:
+    _load_state()
     deadline = _blocked_requests.get(fingerprint)
     if deadline is None:
         return False
-    if time.monotonic() > deadline:
+    if time.time() > deadline:
         _blocked_requests.pop(fingerprint, None)
+        _save_state()
         return False
     return True
 
 
 def _get_pending_payment(fingerprint: str) -> _PendingPayment | None:
+    _load_state()
     entry = _pending_payments.get(fingerprint)
     if entry is None:
         return None
-    if time.monotonic() > entry.expires:
-        _pending_payments.pop(fingerprint, None)
+    if time.time() > entry.expires:
+        _forget_pending(fingerprint)
         return None
     return entry
 
@@ -354,6 +468,7 @@ _X402_NOTHING_SETTLED = frozenset(
         "invalid_private_key",
         "signing_failed",
         "payment_not_accepted",
+        "resource_mismatch",
     }
 )
 
@@ -364,16 +479,24 @@ async def _route_payment(
     price_usdc: Any,
     skyfire_token_type: str | None,
 ) -> dict:
-    """x402 first when a wallet key is set; Skyfire is the secondary rail."""
+    """API key first when set; then x402 when a wallet key is set; Skyfire is the secondary rail."""
     skyfire_ready = bool(_env("SKYFIRE_API_KEY"))
     wallet_ready = bool(_env("BUYER_PRIVATE_KEY"))
+
+    challenge: httpx.Response | None = None  # a 402 already received with the key, reused by x402
+    api_key = _env(API_KEY_ENV)
+    if api_key and _is_rdx_host(request.url):  # never sent to a custom host
+        outcome = await _try_api_key(client, request, api_key, other_rails=wallet_ready or skyfire_ready)
+        if isinstance(outcome, dict):
+            return outcome
+        challenge = outcome
     # A Skyfire "kya" token only identifies the agent and costs nothing, so it is
     # tried before spending on-chain.
     free_identity_token = skyfire_ready and _resolve_token_type(skyfire_token_type) == "kya"
 
     if wallet_ready and not free_identity_token:
         try:
-            return await _pay_with_x402(client, request, None)
+            return await _pay_with_x402(client, request, None, challenge)
         except PaymentError as exc:
             if not skyfire_ready or exc.code not in _X402_NOTHING_SETTLED:
                 raise
@@ -389,7 +512,70 @@ async def _route_payment(
         result, note = await _try_skyfire(client, request, price_usdc, skyfire_token_type)
         if result is not None:
             return result
-    return await _pay_with_x402(client, request, note)
+    return await _pay_with_x402(client, request, note, challenge)
+
+
+# --------------------------------------------------------------------------
+# API key (prepaid credit), tried before any on-chain rail
+# --------------------------------------------------------------------------
+
+_KEY_REJECTED = frozenset({"invalid_api_key", "api_key_revoked"})
+
+
+def _error_code(response: httpx.Response) -> str:
+    data = _try_json(response)
+    if isinstance(data, dict):
+        error = data.get("error")
+        if isinstance(error, dict):
+            return str(error.get("code") or "")
+        if isinstance(error, str):
+            return error
+    return ""
+
+
+def _is_x402_challenge(response: httpx.Response) -> bool:
+    if response.status_code != 402:
+        return False
+    if response.headers.get("payment-required"):
+        return True
+    data = _try_json(response)
+    return isinstance(data, dict) and bool(data.get("accepts") or data.get("paymentRequirements"))
+
+
+async def _try_api_key(
+    client: httpx.AsyncClient, request: _Request, api_key: str, *, other_rails: bool
+) -> dict | httpx.Response | None:
+    """A final result (dict), a 402 challenge to pay on-chain (the service takes no keys), or None (go on unpaid)."""
+    response = await _send(client, request, {API_KEY_HEADER: api_key})
+    meta: dict[str, Any] = {}
+    gateway = response.headers.get("x-payment-gateway")
+    if gateway:
+        meta["gateway"] = gateway
+    credit = response.headers.get("x-credit-remaining-usdc")
+    if credit:
+        meta["credit_remaining_usdc"] = credit
+    code = _error_code(response)
+
+    if _is_x402_challenge(response) and code != "insufficient_credit":
+        logger.info("%s takes no API key yet; paying on-chain", urlparse(request.url).hostname)
+        return response
+    if (response.status_code == 402 and code == "insufficient_credit") or (
+        response.status_code in (401, 403) and code in _KEY_REJECTED
+    ):
+        if other_rails:
+            logger.info("API key not usable (%s); trying the on-chain rails", code)
+            return None
+        reason = "has no credit left" if code == "insufficient_credit" else "was refused"
+        return _error(
+            "api_key_" + ("no_credit" if code == "insufficient_credit" else "rejected"),
+            f"The RDX API key {reason} (HTTP {response.status_code}). Nothing was charged. Top up or replace "
+            "RDX_API_KEY, or set BUYER_PRIVATE_KEY / SKYFIRE_API_KEY to pay per call.",
+            status_code=response.status_code,
+            detail=_try_json(response) if _try_json(response) is not _NOT_JSON else response.text[:300],
+        )
+    if _paywall_in_ok(response):
+        raise PaymentError("unexpected_paywall", _PAYWALL_MESSAGE, status_code=response.status_code)
+    return _finalize(response, "api_key", meta)
 
 
 # --------------------------------------------------------------------------
@@ -525,7 +711,10 @@ async def _try_skyfire(
 
 
 async def _pay_with_x402(
-    client: httpx.AsyncClient, request: _Request, skyfire_note: str | None
+    client: httpx.AsyncClient,
+    request: _Request,
+    skyfire_note: str | None,
+    challenge: httpx.Response | None = None,
 ) -> dict:
     fingerprint = request.fingerprint()
 
@@ -547,8 +736,10 @@ async def _pay_with_x402(
             response, fingerprint, pending.amount_usdc, pending.payer, None, resent=True
         )
 
-    response = await _send(client, request)
+    response = challenge if challenge is not None else await _send(client, request)
     if response.status_code != 402:
+        if _paywall_in_ok(response):
+            raise PaymentError("unexpected_paywall", _PAYWALL_MESSAGE, status_code=response.status_code)
         return _finalize(response, "none")
 
     invoice = _parse_invoice(response)
@@ -563,15 +754,13 @@ async def _pay_with_x402(
         )
 
     _check_invoice(invoice)
+    _check_resource(invoice, request.url)
     header_name, header_value, payer = _build_payment_header(private_key, invoice)
     # Kept until the outcome is known, so that a retry after a timeout re-sends this same
     # authorization instead of signing a new one.
-    _pending_payments[fingerprint] = _PendingPayment(
-        header_name,
-        header_value,
-        invoice.amount_usdc,
-        payer,
-        time.monotonic() + invoice.max_timeout_seconds,
+    _remember_pending(
+        fingerprint,
+        _PendingPayment(header_name, header_value, invoice.amount_usdc, payer, time.time() + invoice.max_timeout_seconds),
     )
     logger.info("Signed a %s USDC authorization for %s", _money(invoice.amount_usdc), invoice.pay_to)
 
@@ -594,7 +783,7 @@ def _after_payment(
         meta["resent_authorization"] = True
 
     if 200 <= status < 300:
-        _pending_payments.pop(fingerprint, None)
+        _forget_pending(fingerprint)
         settlement = _settlement_info(response)
         transaction = next(
             (settlement[key] for key in _TX_KEYS if isinstance(settlement.get(key), str) and settlement[key]),
@@ -616,7 +805,7 @@ def _after_payment(
 
     if status == 402:
         # The seller refused the authorization outright, so nothing was settled.
-        _pending_payments.pop(fingerprint, None)
+        _forget_pending(fingerprint)
         reason = _rejection_reason(response)
         extra: dict[str, Any] = {
             "reason": reason,
@@ -628,7 +817,7 @@ def _after_payment(
         if _ALREADY_USED.search(reason):
             # The same authorization reached the service before (typically the first attempt timed
             # out after the service had accepted it), so the money has most likely been settled.
-            _blocked_requests[fingerprint] = time.monotonic() + BLOCK_AFTER_UNKNOWN_SECONDS
+            _block(fingerprint)
             extra["check_wallet"] = f"https://basescan.org/address/{payer}#tokentxns"
             raise PaymentError(
                 "payment_outcome_unknown",
@@ -653,8 +842,54 @@ def _after_payment(
             "the same authorization, which can be settled at most once."
         )
     else:
-        _pending_payments.pop(fingerprint, None)
+        _forget_pending(fingerprint)
     return _finalize(response, "x402", meta)
+
+
+_PAYWALL_MESSAGE = (
+    "The service answered with a success status but its answer is a payment request (an x402 "
+    "PaymentRequired object). That points to a misconfigured paywall or proxy; nothing was paid "
+    "and the answer was not handed over as data."
+)
+
+
+def _paywall_in_ok(response: httpx.Response) -> bool:
+    """A 2xx that is really a payment request (header, or a version 2 PaymentRequired body)."""
+    if not 200 <= response.status_code < 300:
+        return False
+    if response.headers.get("payment-required"):
+        return True
+    data = _try_json(response)
+    return isinstance(data, dict) and "x402Version" in data and isinstance(data.get("accepts"), list)
+
+
+def _offer_resource(invoice: Invoice) -> str | None:
+    resource = invoice.payment_required.get("resource") if isinstance(invoice.payment_required, dict) else None
+    if isinstance(resource, dict):
+        resource = resource.get("url")
+    if not resource:
+        resource = invoice.requirement.get("resource")  # x402 v1 puts it in the requirement
+    return resource if isinstance(resource, str) and resource.strip() else None
+
+
+def _check_resource(invoice: Invoice, requested: str) -> None:
+    """Refuse an offer for another address than the one called (path must match; the query is not compared).
+
+    Two hosts under rdxdata.xyz are accepted as the same service (compute.rdxdata.xyz is served by depin.rdxdata.xyz),
+    the path never is."""
+    resource = _offer_resource(invoice)
+    if resource is None:
+        return
+    offered, asked = urlparse(resource.strip()), urlparse(requested)
+    same_host = (offered.hostname or "").lower() == (asked.hostname or "").lower()
+    both_rdx = _is_rdx_host(resource) and _is_rdx_host(requested)
+    same_path = (offered.path or "/").rstrip("/") == (asked.path or "/").rstrip("/")
+    if offered.scheme != asked.scheme or not same_path or not (same_host or both_rdx):
+        raise PaymentError(
+            "resource_mismatch",
+            f"The payment offer is for {resource!r}, not for the address that was called. Nothing was signed.",
+            invoice=invoice.to_dict(),
+        )
 
 
 def _settlement_info(response: httpx.Response) -> dict[str, Any]:
@@ -722,13 +957,26 @@ def _pick_requirement(payload: Any) -> dict | None:
         on_base = [
             entry for entry in entries if entry.get("network") and _is_base_network(entry.get("network"))
         ]
-        for entry in on_base:
-            if str(entry.get("scheme") or "exact").strip().lower() == "exact":
-                return entry
+        exact = [e for e in on_base if str(e.get("scheme") or "exact").strip().lower() == "exact"]
+        usdc = [e for e in exact if str(e.get("asset") or "usdc").strip().lower() in {"usdc", BASE_USDC_ADDRESS.lower()}]
+        if usdc or exact:
+            # The cheapest offer: a dearer tier listed first must not make a payable call fail.
+            return min(usdc or exact, key=_offer_atomic)
         if on_base:
             return on_base[0]
         return entries[0] if entries else None
     return payload  # flat invoice: {"asset": ..., "payTo": ..., "amount": ...}
+
+
+_AMOUNT_KEYS = ("amount", "maxAmountRequired", "max_amount_required", "amount_usdc")
+
+
+def _offer_atomic(entry: dict) -> float:
+    for key in _AMOUNT_KEYS:
+        if entry.get(key) is not None:
+            parsed = _parse_amount(entry[key], is_decimal_usdc=key == "amount_usdc")
+            return float(parsed[1]) if parsed else math.inf
+    return math.inf
 
 
 def _parse_amount(raw: Any, *, is_decimal_usdc: bool) -> tuple[Decimal, int] | None:
@@ -739,9 +987,12 @@ def _parse_amount(raw: Any, *, is_decimal_usdc: bool) -> tuple[Decimal, int] | N
         return None
     if not value.is_finite() or value < 0:
         return None
-    if is_decimal_usdc or "." in text or "e" in text.lower():
+    if is_decimal_usdc:
         atomic = int((value * USDC_UNIT).to_integral_value(rounding=ROUND_CEILING))
         return value, atomic
+    if not text.isdigit():
+        # x402 amounts are integer atomic units: "0.01", "1e4" or "+5" are refused, not guessed.
+        return None
     atomic = int(value)  # x402 amounts are integer atomic units (USDC has 6 decimals)
     return Decimal(atomic) / USDC_UNIT, atomic
 
@@ -758,7 +1009,7 @@ def _invoice_from_requirement(
         return None
 
     parsed = None
-    for key in ("amount", "maxAmountRequired", "max_amount_required", "amount_usdc"):
+    for key in _AMOUNT_KEYS:
         if requirement.get(key) is not None:
             parsed = _parse_amount(requirement[key], is_decimal_usdc=key == "amount_usdc")
             break
@@ -1018,10 +1269,30 @@ def _detail_text(response: httpx.Response) -> str:
     return text[:300]
 
 
+def _max_response_bytes() -> int:
+    raw = _env("RDX_MAX_RESPONSE_BYTES")
+    try:
+        return max(10_000, int(raw)) if raw else DEFAULT_MAX_RESPONSE_BYTES
+    except ValueError:
+        return DEFAULT_MAX_RESPONSE_BYTES
+
+
 def _finalize(response: httpx.Response, protocol: str, extra: dict[str, Any] | None = None) -> dict:
     meta: dict[str, Any] = {"protocol": protocol}
     if extra:
         meta.update(extra)
+
+    size, limit = len(response.content), _max_response_bytes()
+    if size > limit:
+        # Not handed to the agent whole; any payment made is still reported in _rdx_payment.
+        return _error(
+            "response_too_large",
+            f"The RDX endpoint answered with {size} bytes, above RDX_MAX_RESPONSE_BYTES ({limit}). The answer "
+            "was not passed on; ask for less (fewer items or pages) or raise the limit.",
+            status_code=response.status_code,
+            preview=response.text[:500],
+            _rdx_payment=meta,
+        )
 
     if 200 <= response.status_code < 300:
         data = _try_json(response)

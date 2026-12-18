@@ -1,0 +1,10 @@
+{
+  "identifier": "dautonb-rdx-data-mcp",
+  "name": "RDX Data Network",
+  "version": "2.1.1",
+  "author": "dautonb",
+  "authorUrl": "https://github.com/dautonb",
+  "description": "Pay-per-call crypto, macro FX, security and web data for AI agents via Skyfire or Base USDC.",
+  "homepage": "https://rdxdata.xyz",
+  "tags": ["crypto", "finance", "x402", "skyfire", "usdc"]
+}

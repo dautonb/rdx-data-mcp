@@ -223,6 +223,14 @@ CASES = [
         {"refresh": "true"},
         None,
     ),
+    (
+        "get_prediction_market_arbitrage",
+        {"include_pairs": True},
+        u("predict", "/v1/markets/prediction-trends"),
+        "GET",
+        {"include_pairs": "true"},
+        None,
+    ),
     ("get_rwa_premium_analytics", {}, u("rwa", "/v1/rwa/analytics"), "GET", None, None),
     (
         "get_rwa_premium_analytics",
@@ -255,7 +263,7 @@ CASES = [
         {},
         u("funding", "/v1/funding/arbitrage"),
         "GET",
-        {"fee_bps": 0.0, "hold_hours": 8},
+        None,  # service defaults: venue VIP0 fees, 72 h, top 10 (2.5.0: no more fee_bps=0 sent by default)
         None,
     ),
     (
@@ -264,6 +272,16 @@ CASES = [
         u("funding", "/v1/funding/arbitrage"),
         "GET",
         {"fee_bps": 5.5, "hold_hours": 24},
+        None,
+    ),
+    (
+        "get_funding_rate_arbitrage",
+        {"limit": 20, "coins": " btc, eth,btc ", "venues": "Binance,hyperliquid", "min_apr": 10, "watchlist": 0,
+         "include": "legs"},
+        u("funding", "/v1/funding/arbitrage"),
+        "GET",
+        {"limit": 20, "coins": "BTC,ETH", "venues": "binance,hyperliquid", "min_apr": 10, "watchlist": 0,
+         "include": "legs"},
         None,
     ),
     (
@@ -398,6 +416,14 @@ INVALID = [
     ("verify_citation_or_url", {"url": "ftp://x.example/file"}),
     ("get_funding_rate_arbitrage", {"fee_bps": -1}),
     ("get_funding_rate_arbitrage", {"hold_hours": 0}),
+    ("get_funding_rate_arbitrage", {"fee_bps": 101}),
+    ("get_funding_rate_arbitrage", {"limit": 0}),
+    ("get_funding_rate_arbitrage", {"limit": 51}),
+    ("get_funding_rate_arbitrage", {"venues": "binance"}),
+    ("get_funding_rate_arbitrage", {"venues": "binance,ftx"}),
+    ("get_funding_rate_arbitrage", {"coins": "BTC,ETH-PERP"}),
+    ("get_funding_rate_arbitrage", {"watchlist": 21}),
+    ("get_funding_rate_arbitrage", {"include": "everything"}),
     ("get_global_coffee_commodities", {"region": "brazil"}),
     ("audit_package_dependency", {"ecosystem": "nope"}),
     ("audit_package_dependency", {"package": "bad name; rm -rf"}),
@@ -419,7 +445,7 @@ INVALID = [
     ("parse_remote_pdf_document", {"url": ""}),
     ("parse_remote_pdf_document", {"url": "ftp://x.example/a.pdf"}),
     ("parse_remote_pdf_document", {"url": "https://x.example/a.pdf", "max_pages": 0}),
-    ("parse_remote_pdf_document", {"url": "https://x.example/a.pdf", "max_pages": 201}),
+    ("parse_remote_pdf_document", {"url": "https://x.example/a.pdf", "max_pages": 101}),
 ]
 
 
@@ -448,7 +474,7 @@ def test_catalog_tool_is_free_and_complete(monkeypatch):
     assert all(group["tools"] for group in catalog["categories"])
     assert catalog["payment_configured"]["skyfire_configured"] is False
     assert catalog["payment_configured"]["x402_base_usdc_configured"] is False
-    assert catalog["price_range_usdc_per_call"] == {"min": "0.001", "max": "0.10"}
+    assert catalog["price_range_usdc_per_call"] == {"min": "0.001", "max": "0.05"}
 
 
 def test_catalog_is_internally_consistent():
@@ -458,7 +484,7 @@ def test_catalog_is_internally_consistent():
     for tool in TOOLS:
         assert tool.category in CATEGORIES
         assert tool.url.startswith("https://") and tool.host.endswith(".rdxdata.xyz")
-        assert 0.001 <= float(tool.price_usdc) <= 0.10
+        assert 0.001 <= float(tool.price_usdc) <= 0.05
 
 
 def test_every_docstring_states_cost_freshness_and_inputs():
@@ -473,7 +499,7 @@ def test_every_docstring_states_cost_freshness_and_inputs():
 def test_package_version_matches_pyproject():
     pyproject = Path(__file__).resolve().parents[1] / "pyproject.toml"
     match = re.search(r'^version = "([^"]+)"', pyproject.read_text(), re.MULTILINE)
-    assert match and match.group(1) == __version__ == "2.3.0"
+    assert match and match.group(1) == __version__ == "2.5.0"
 
 
 def test_registry_metadata_matches_the_package():

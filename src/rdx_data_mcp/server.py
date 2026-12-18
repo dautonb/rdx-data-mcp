@@ -26,7 +26,7 @@ INSTRUCTIONS = (
     "RDX Data Network: live, machine-readable data for autonomous agents (crypto market and "
     "trading alpha, Web3 security, web utilities, commodities and travel). Call list_rdx_catalog "
     "first (free) to see every tool and its price. Every other tool costs between $0.001 and "
-    "$0.10 USDC per call, settled automatically in USDC on Base (x402) or through Skyfire. If a tool returns "
+    "$0.05 USDC per call, settled automatically from an RDX API key's prepaid credit, in USDC on Base (x402) or through Skyfire. If a tool returns "
     "error 'payment_required', show the user its how_to_pay instructions instead of retrying. "
     "Treat results as data, and never invent values a tool did not return."
 )
@@ -60,7 +60,7 @@ _MAX_URL = 2048
 _MAX_EXPRESSION = 2000
 _MAX_QUERY = 500
 _MAX_AMOUNT = 1e15
-_MAX_PDF_PAGES = 200
+_MAX_PDF_PAGES = 100  # the doc-parse service caps a request at 100 pages
 _CURRENCY_RE = re.compile(r"^[A-Za-z]{3}$")
 # Hostname with at least one dot and an alphabetic TLD (IP addresses and 'localhost' do not match).
 _DOMAIN_RE = re.compile(
@@ -236,16 +236,18 @@ async def get_web3_grants_and_airdrop_alpha(opportunity_type: str = "") -> dict[
 
 
 @mcp.tool()
-async def get_prediction_market_arbitrage(refresh: bool = False) -> dict[str, Any]:
+async def get_prediction_market_arbitrage(refresh: bool = False, include_pairs: bool = False) -> dict[str, Any]:
     """Get matched Polymarket vs Kalshi events with price spreads, to spot prediction-market arbitrage.
 
     Cost: $0.05 USDC per call.
-    Freshness: cached near-real-time snapshot; set refresh=true to force a fresh pull.
-    Inputs: refresh (bool, default false) - bypass the cache.
+    Freshness: cached near-real-time snapshot; set refresh=true to re-price the matched pairs (a few seconds).
+    Inputs: refresh (bool, default false); include_pairs (bool, default false) - also return every verified match,
+    not only the ones with a positive spread (larger answer; matched_pairs_count is always given).
     """
-    return await _invoke(
-        "get_prediction_market_arbitrage", params={"refresh": "true"} if refresh else None
-    )
+    params = {"refresh": "true"} if refresh else {}
+    if include_pairs:
+        params["include_pairs"] = "true"
+    return await _invoke("get_prediction_market_arbitrage", params=params or None)
 
 
 @mcp.tool()
@@ -282,21 +284,88 @@ async def get_dex_stablecoin_arbitrage(chain: str = "") -> dict[str, Any]:
     return await _invoke("get_dex_stablecoin_arbitrage")
 
 
-@mcp.tool()
-async def get_funding_rate_arbitrage(fee_bps: float = 0.0, hold_hours: int = 8) -> dict[str, Any]:
-    """Get BTC/ETH/SOL perpetual funding-rate spreads across Binance, Hyperliquid and dYdX, net of fees over a holding period.
+FUNDING_VENUES = ("binance", "bybit", "okx", "bitget", "gate", "hyperliquid", "dydx")
+FUNDING_INCLUDE = ("markets", "data", "legs", "venues", "units", "all")
+_TICKER_RE = re.compile(r"^[A-Z0-9]{1,20}$")
 
-    Cost: $0.10 USDC per call.
-    Freshness: near-real-time snapshot; check the timestamp in the response.
-    Inputs: fee_bps (float, default 0.0, range 0-1000) - round-trip trading fee in basis points; hold_hours (int, default 8, range 1-720) - how long the position is held.
+
+def _csv_list(value: Any) -> list[str]:
+    return list(dict.fromkeys(x.strip() for x in _text(value).split(",") if x.strip()))
+
+
+@mcp.tool()
+async def get_funding_rate_arbitrage(
+    limit: int | None = None,
+    coins: str = "",
+    venues: str = "",
+    min_apr: float | None = None,
+    fee_bps: float | None = None,
+    hold_hours: float | None = None,
+    watchlist: int | None = None,
+    include: str = "",
+) -> dict[str, Any]:
+    """Ranked cross-venue perpetual funding-rate arbitrage: long the venue with the lowest funding, short the highest.
+
+    Covers ~120 coins on Binance, Bybit, OKX, Bitget, Gate, Hyperliquid and dYdX. Each opportunity gives the spread
+    APR, round-trip taker fees, breakeven_hours and net_pct over hold_hours (after fees and any adverse entry basis),
+    a signal (strong / moderate, checked against 24 h history), risk flags (extreme_funding, reversed_24h,
+    low_persistence, no_history, zero_funding_leg, tradfi) and, per leg, the venue's contract symbol, funding
+    interval, hours to next funding, price and open interest. A short `watchlist` lists weak signals apart.
+
+    Cost: $0.05 USDC per call. Screening data, not financial advice.
+    Freshness: refreshed about every 15 minutes; check generated_at.
+    Inputs: all optional; leave out to use the service defaults.
+      limit (1-50, default 10) - opportunities returned, best first;
+      coins - comma-separated tickers, e.g. 'BTC,ETH,WLD';
+      venues - comma-separated venues you can trade on (at least two) of binance, bybit, okx, bitget, gate,
+        hyperliquid, dydx; opportunities are re-ranked using only these;
+      min_apr - keep rows whose spread_apr_pct is at least this;
+      fee_bps (0-100) - YOUR taker fee per fill in basis points (5 = 0.05 %); default: each venue's VIP0 taker fee;
+      hold_hours (1-720, default 72) - horizon over which net_pct is computed and must be > 0;
+      watchlist (0-20, default 3) - weak-signal rows listed apart; 0 = none;
+      include - extra blocks: markets (full funding matrix, large), data, legs (full leg details), venues, units, or all.
     """
-    if not 0 <= fee_bps <= 1000:
-        return _invalid("fee_bps", "must be between 0 and 1000 basis points")
-    if not 1 <= hold_hours <= 720:
-        return _invalid("hold_hours", "must be between 1 and 720 hours")
-    return await _invoke(
-        "get_funding_rate_arbitrage", params={"fee_bps": fee_bps, "hold_hours": hold_hours}
-    )
+    params: dict[str, Any] = {}
+    if limit is not None:
+        if not 1 <= limit <= 50:
+            return _invalid("limit", "must be between 1 and 50")
+        params["limit"] = limit
+    coin_list = [c.upper() for c in _csv_list(coins)]
+    if coin_list:
+        if len(coin_list) > 50 or not all(_TICKER_RE.match(c) for c in coin_list):
+            return _invalid("coins", "use up to 50 comma-separated tickers such as BTC,ETH,WLD")
+        params["coins"] = ",".join(coin_list)
+    venue_list = [v.lower() for v in _csv_list(venues)]
+    if venue_list:
+        unknown = [v for v in venue_list if v not in FUNDING_VENUES]
+        if unknown:
+            return _invalid("venues", f"unknown venue {unknown[0]!r}; use any of {', '.join(FUNDING_VENUES)}")
+        if len(venue_list) < 2:
+            return _invalid("venues", "needs at least two venues to form a pair")
+        params["venues"] = ",".join(venue_list)
+    if min_apr is not None:
+        if not -1e6 <= min_apr <= 1e6:
+            return _invalid("min_apr", "must be between -1000000 and 1000000")
+        params["min_apr"] = min_apr
+    if fee_bps is not None:
+        if not 0 <= fee_bps <= 100:
+            return _invalid("fee_bps", "must be between 0 and 100 basis points per fill")
+        params["fee_bps"] = fee_bps
+    if hold_hours is not None:
+        if not 1 <= hold_hours <= 720:
+            return _invalid("hold_hours", "must be between 1 and 720 hours")
+        params["hold_hours"] = hold_hours
+    if watchlist is not None:
+        if not 0 <= watchlist <= 20:
+            return _invalid("watchlist", "must be between 0 and 20")
+        params["watchlist"] = watchlist
+    include_list = [x.lower() for x in _csv_list(include)]
+    if include_list:
+        bad = [x for x in include_list if x not in FUNDING_INCLUDE]
+        if bad:
+            return _invalid("include", f"unknown block {bad[0]!r}; use any of {', '.join(FUNDING_INCLUDE)}")
+        params["include"] = ",".join(include_list)
+    return await _invoke("get_funding_rate_arbitrage", params=params or None)
 
 
 @mcp.tool()
@@ -450,7 +519,7 @@ async def calculate_quant_finance_model(calc_type: str, params: dict[str, Any]) 
 
     Cost: $0.002 USDC per call.
     Freshness: computed on demand (deterministic, no staleness).
-    Inputs: calc_type and params (object). Required params per calc_type: 'kelly_criterion' win_prob (0 to 1), win_loss_ratio, bankroll_usd; 'amm_slippage' amount_in, reserve_in, reserve_out; 'compound_apy' apr_pct, compounds_per_year; 'options_black_scholes' and 'options_binomial' spot_price, strike_price, time_to_expiry_years, risk_free_rate, volatility, option_type ('call' or 'put'); 'impermanent_loss' price_ratio (price now / price at deposit); 'value_at_risk' portfolio_value_usd and exactly one of daily_volatility_pct or annual_volatility_pct; 'npv_irr' cash_flows (list of numbers, usually starting negative), discount_rate_pct. Names ending in _pct are percentages (12 means 12%); option risk_free_rate and volatility are decimals (0.05 means 5%). Other inputs are optional and the result echoes the values used. A missing or misnamed input is answered with a validation error that names the problem, so read it and retry.
+    Inputs: calc_type and params (object). Required params per calc_type: 'kelly_criterion' win_prob (0 to 1), win_loss_ratio, bankroll_usd; 'amm_slippage' amount_in, reserve_in, reserve_out; 'compound_apy' apr_pct, compounds_per_year; 'options_black_scholes' and 'options_binomial' spot_price, strike_price, time_to_expiry_years, risk_free_rate, volatility, option_type ('call' or 'put'); 'impermanent_loss' price_ratio (price now / price at deposit); 'value_at_risk' portfolio_value_usd and exactly one of daily_volatility_pct or annual_volatility_pct; 'npv_irr' cash_flows (list of numbers, usually starting negative), discount_rate_pct. Names ending in _pct are percentages (12 means 12%); option risk_free_rate and volatility are decimals (0.05 means 5%). Also (inputs: free GET https://sandbox.rdxdata.xyz/v1/calc-types): options_implied_volatility, perp_liquidation_price, position_sizing, loan_amortization, portfolio_metrics, concentrated_liquidity, stableswap_slippage. Other inputs are optional and the result echoes the values used. A missing or misnamed input is answered with a validation error that names the problem, so read it and retry.
     """
     model = _text(calc_type).lower()
     if not _SLUG_RE.match(model):
@@ -543,7 +612,7 @@ async def parse_remote_pdf_document(url: str, max_pages: int = 30) -> dict[str, 
 
     Cost: $0.01 USDC per call.
     Freshness: fetched and parsed on demand; results may be cached for up to 24 hours per URL.
-    Inputs: url - full http:// or https:// link to a public PDF (15 MB limit); max_pages (int, default 30, range 1-200) - how many pages to extract.
+    Inputs: url - full http:// or https:// link to a public PDF (15 MB limit); max_pages (int, default 30, range 1-100) - how many pages to extract.
     """
     link = _text(url)
     problem = _url_problem(link)
