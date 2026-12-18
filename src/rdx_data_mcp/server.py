@@ -665,13 +665,30 @@ async def get_travel_flash_deals(region: str = "") -> dict[str, Any]:
 # --------------------------------------------------------------------------
 
 
-def main() -> None:
-    """Run the MCP server over stdio (the transport used by Claude, Cursor and Windsurf)."""
+def main(argv: list[str] | None = None) -> None:
+    """Run the MCP server: stdio by default (Claude, Cursor, Windsurf), or ``--http`` for the hosted mode."""
+    import argparse
+
+    parser = argparse.ArgumentParser(prog="rdx-data-mcp", description="RDX Data Network MCP server")
+    parser.add_argument(
+        "--http",
+        action="store_true",
+        help="serve Streamable HTTP at /mcp; each caller pays with its own X-API-Key (see rdx_data_mcp.remote)",
+    )
+    parser.add_argument("--host", default=os.environ.get("HOST", "127.0.0.1"))
+    parser.add_argument("--port", type=int, default=int(os.environ.get("PORT", "8000")))
+    args = parser.parse_args(argv)
+
     level = getattr(logging, os.environ.get("RDX_LOG_LEVEL", "WARNING").strip().upper(), logging.WARNING)
-    # stdout carries the MCP protocol, so all logging goes to stderr.
+    # stdout carries the MCP protocol over stdio, so all logging goes to stderr.
     logging.basicConfig(
         level=level, stream=sys.stderr, format="%(asctime)s %(name)s %(levelname)s %(message)s"
     )
+    if args.http:
+        from .remote import serve
+
+        serve(args.host, args.port)
+        return
     mcp.run(transport="stdio")
 
 

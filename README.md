@@ -15,6 +15,11 @@ Agents discover the tools for free, then pay per call (from **$0.001 to $0.05 US
 
 ## What's new
 
+**2.6.0**: **hosted server** at `https://mcp.rdxdata.xyz/mcp` (Streamable HTTP) for clients that connect to a URL:
+Arcade (Remote MCP), Composio, Claude Code `--transport http`, custom connectors. Each caller pays with its own
+prepaid RDX API key (`X-API-Key`). The hosted server holds no wallet or key. Run it yourself with
+`rdx-data-mcp --http`. See [Hosted server](#hosted-server).
+
 **2.5.0**: **`get_funding_rate_arbitrage` follows the funding service 2.3.0** (price now **$0.05**, was $0.10).
 * New optional inputs: `limit` (1-50), `coins`, `venues` (the ones you trade on, re-ranked), `min_apr`, `watchlist`
   (0-20 weak-signal rows) and `include` (markets, data, legs, venues, units, all).
@@ -240,6 +245,34 @@ The repository root is also an [Open Plugins](https://open-plugins.com) plugin: 
 metadata and `.mcp.json` declares the server (`uvx rdx-data-mcp`, so [uv](https://docs.astral.sh/uv/) must be installed).
 Neither file contains secrets. To enable paid calls, add `SKYFIRE_API_KEY` and/or `BUYER_PRIVATE_KEY` to the
 server's `env` in your host's settings, as in the examples above.
+
+## Hosted server
+
+`https://mcp.rdxdata.xyz/mcp` serves the same tools over Streamable HTTP (stateless, JSON responses).
+
+* **Auth:** send your prepaid RDX API key on every request as `X-API-Key: rdx_live_...` or
+  `Authorization: Bearer rdx_live_...`. Each call takes its price from that key's credit, and errors are never
+  charged. Without a key, `tools/list` and the free `list_rdx_catalog` still work, and paid tools answer
+  `api_key_required` without calling anything.
+* **No custody:** the key lives only for its own request. It is never stored or logged. The hosted server never pays
+  with its own environment (no operator wallet, Skyfire key or API key), and operator settings cannot loosen its
+  host allowlist.
+* To pay per call from your own Base wallet or Skyfire key instead, run the local server (`uvx rdx-data-mcp`).
+
+```bash
+# Claude Code
+claude mcp add --transport http rdx-data https://mcp.rdxdata.xyz/mcp --header "X-API-Key: rdx_live_..."
+```
+
+```json
+{ "mcpServers": { "rdx-data": { "type": "http", "url": "https://mcp.rdxdata.xyz/mcp",
+  "headers": { "X-API-Key": "rdx_live_..." } } } }
+```
+
+**Arcade:** Servers > Add Server > Remote MCP, URL `https://mcp.rdxdata.xyz/mcp`, header `X-API-Key`.
+
+**Self-host:** run `rdx-data-mcp --http --host 0.0.0.0 --port 8000`. The endpoint is `/mcp`, and `/health`
+describes it. For Vercel, deploy [`deploy/vercel`](deploy/vercel/README.md) as the project's Root Directory.
 
 ## Pricing
 

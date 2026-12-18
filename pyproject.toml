@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "rdx-data-mcp"
-version = "2.5.0"
+version = "2.6.0"
 description = "MCP server giving AI agents pay-per-call access to the RDX Data Network (rdxdata.xyz), paid in USDC on Base via x402, or through Skyfire."
 readme = "README.md"
 requires-python = ">=3.10"

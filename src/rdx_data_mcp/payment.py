@@ -47,6 +47,7 @@ import os
 import re
 import secrets
 import time
+from contextvars import ContextVar, Token
 from dataclasses import dataclass, field
 from decimal import ROUND_CEILING, Decimal, InvalidOperation
 from typing import Any
@@ -132,9 +133,30 @@ def _error(code: str, message: str, **extra: Any) -> dict[str, Any]:
     return {"error": code, "message": message, **extra}
 
 
+# Hosted mode (rdx_data_mcp.remote): the caller's own RDX API key, taken from its HTTP request. While it is set the
+# process environment is never read, so a hosted server can never pay with an operator wallet, Skyfire key or API
+# key, nor be loosened by operator settings such as RDX_ALLOW_CUSTOM_HOSTS.
+_REQUEST_CREDENTIALS: ContextVar[dict[str, str] | None] = ContextVar("rdx_request_credentials", default=None)
+HOSTED_ALLOWED_ENV = frozenset({"RDX_API_KEY"})
+
+
+def use_request_credentials(credentials: dict[str, str]) -> Token:
+    """Serve the current task (and the tasks it starts) with these credentials only; returns a reset token."""
+    return _REQUEST_CREDENTIALS.set({k: v for k, v in credentials.items() if k in HOSTED_ALLOWED_ENV and v})
+
+
+def reset_request_credentials(token: Token) -> None:
+    _REQUEST_CREDENTIALS.reset(token)
+
+
+def hosted_mode() -> bool:
+    return _REQUEST_CREDENTIALS.get() is not None
+
+
 def _env(name: str) -> str | None:
-    """Environment variable value, treating unset and blank the same."""
-    value = os.environ.get(name)
+    """Environment variable value, treating unset and blank the same (request credentials in hosted mode)."""
+    hosted = _REQUEST_CREDENTIALS.get()
+    value = hosted.get(name) if hosted is not None else os.environ.get(name)
     if value is None:
         return None
     value = value.strip()
@@ -424,6 +446,15 @@ async def call_rdx_endpoint(
             "host_not_allowed",
             f"Refusing to call or pay {urlparse(url).hostname!r}: "
             f"only https://*.{ROOT_DOMAIN} endpoints are allowed.",
+        )
+
+    if hosted_mode() and not _env(API_KEY_ENV):
+        return _error(
+            "api_key_required",
+            "This hosted RDX server pays only with your own prepaid RDX API key. Send it with every request as "
+            "the header 'X-API-Key: rdx_live_...' (or 'Authorization: Bearer rdx_live_...'). Nothing was charged.",
+            how_to_get="Request a key at https://rdxdata.xyz (inquiry form, path: Prepaid API key), or run the "
+            "local server (uvx rdx-data-mcp) to pay per call from your own Base wallet or Skyfire key.",
         )
 
     clean_params = {k: v for k, v in (params or {}).items() if v is not None} or None

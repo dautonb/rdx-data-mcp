@@ -499,7 +499,7 @@ def test_every_docstring_states_cost_freshness_and_inputs():
 def test_package_version_matches_pyproject():
     pyproject = Path(__file__).resolve().parents[1] / "pyproject.toml"
     match = re.search(r'^version = "([^"]+)"', pyproject.read_text(), re.MULTILINE)
-    assert match and match.group(1) == __version__ == "2.5.0"
+    assert match and match.group(1) == __version__ == "2.6.0"
 
 
 def test_registry_metadata_matches_the_package():
@@ -515,10 +515,17 @@ def test_registry_metadata_matches_the_package():
     assert package["transport"] == {"type": "stdio"}
     assert meta["version"] == package["version"] == __version__
     assert {var["name"] for var in package["environmentVariables"]} == {
+        "RDX_API_KEY",
         "SKYFIRE_API_KEY",
         "BUYER_PRIVATE_KEY",
     }
     assert all(var["isRequired"] is False for var in package["environmentVariables"])
+    remote = meta["remotes"][0]
+    assert remote == {
+        "type": "streamable-http",
+        "url": "https://mcp.rdxdata.xyz/mcp",
+        "headers": [{**remote["headers"][0], "name": "X-API-Key", "isRequired": False, "isSecret": True}],
+    }
 
 
 def test_open_plugin_files_match_the_package():
