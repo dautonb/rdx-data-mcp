@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from typing import Any
 
 import pytest
@@ -57,6 +58,11 @@ def _tool_text(response: Any) -> str:
     return response.json()["result"]["content"][0]["text"]
 
 
+def _tool_json(response: Any) -> dict:
+    """Tool output as a dict: SDK versions differ in how they lay out the JSON text (indent or compact)."""
+    return json.loads(_tool_text(response))
+
+
 def test_health_and_tool_list_need_no_key(seen: list) -> None:
     async def go() -> None:
         async with _client() as c:
@@ -69,7 +75,7 @@ def test_health_and_tool_list_need_no_key(seen: list) -> None:
             listed = await _post(c, "tools/list")
             assert len(listed.json()["result"]["tools"]) == health.json()["tools"]
             catalog = await _post(c, "tools/call", {"name": "list_rdx_catalog", "arguments": {}})
-            assert '"api_key_configured": false' in _tool_text(catalog)
+            assert _tool_json(catalog)["payment_configured"]["api_key_configured"] is False
 
     run(go())
     assert seen == []
@@ -80,7 +86,7 @@ def test_paid_tool_without_key_is_refused_before_any_call(seen: list) -> None:
         async with _client() as c:
             return _tool_text(await _post(c, "tools/call", {"name": "get_crypto_market_pulse", "arguments": {}}))
 
-    assert '"api_key_required"' in run(go())
+    assert json.loads(run(go()))["error"] == "api_key_required"
     assert seen == []  # the operator's own key and wallet were not used
 
 
@@ -107,7 +113,7 @@ def test_each_request_pays_with_its_own_key_only(seen: list) -> None:
 
     responses = run(go())
     for key, response in zip(keys, responses):
-        assert f'"key_seen": "{key}"' in _tool_text(response)
+        assert _tool_json(response)["key_seen"] == key
     assert {s[1] for s in seen} == set(keys)
     assert all(s[2] is None and s[3] is None for s in seen)  # never the operator's wallet or Skyfire key
     assert payment._REQUEST_CREDENTIALS.get() is None  # nothing leaks out of the request
@@ -123,7 +129,7 @@ def test_bearer_header_works(seen: list) -> None:
             )
             return _tool_text(r)
 
-    assert f'"key_seen": "{KEY}"' in run(go())
+    assert json.loads(run(go()))["key_seen"] == KEY
 
 
 def test_cors_preflight_and_unknown_path() -> None:
