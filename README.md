@@ -15,6 +15,8 @@ Agents discover the tools for free, then pay per call (from **$0.001 to $0.05 US
 
 ## What's new
 
+**2.6.1**: released through GitHub Actions Trusted Publishing, so the PyPI release carries verified provenance again. No code changes from 2.6.0.
+
 **2.6.0**: **hosted server** at `https://mcp.rdxdata.xyz/mcp` (Streamable HTTP) for clients that connect to a URL:
 Arcade (Remote MCP), Composio, Claude Code `--transport http`, custom connectors. Each caller pays with its own
 prepaid RDX API key (`X-API-Key`). The hosted server holds no wallet or key. Run it yourself with

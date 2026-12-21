@@ -499,7 +499,7 @@ def test_every_docstring_states_cost_freshness_and_inputs():
 def test_package_version_matches_pyproject():
     pyproject = Path(__file__).resolve().parents[1] / "pyproject.toml"
     match = re.search(r'^version = "([^"]+)"', pyproject.read_text(), re.MULTILINE)
-    assert match and match.group(1) == __version__ == "2.6.0"
+    assert match and match.group(1) == __version__ == "2.6.1"
 
 
 def test_registry_metadata_matches_the_package():
