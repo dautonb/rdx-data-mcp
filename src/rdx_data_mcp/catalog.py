@@ -371,6 +371,22 @@ TOOLS: tuple[RdxTool, ...] = (
         variants=(("vietnam", "when `region` is 'vietnam'", "/v1/coffee/vietnam"),),
     ),
     RdxTool(
+        name="get_commodity_prices_and_spreads",
+        category=COMMODITIES,
+        service="commodity",
+        path="/v1/commodity/prices",
+        price_usdc=_P("0.01"),
+        summary=(
+            "WTI, Brent, natural gas, gold, silver and copper: live perpetual prices, official EIA spot prices, "
+            "Brent-WTI, 3-2-1 crack and gold/silver spreads, US inventories and CFTC fund positioning."
+        ),
+        freshness=(
+            "Live prices are normally under a minute old, around the clock; EIA and CFTC figures are published "
+            "days later. Every figure has its own as_of."
+        ),
+        inputs="symbols (optional): comma-separated from WTI, BRENT, NATGAS, GOLD, SILVER, COPPER; group (optional): 'energy' or 'metals'",
+    ),
+    RdxTool(
         name="get_travel_flash_deals",
         category=COMMODITIES,
         service="travel",

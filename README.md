@@ -10,10 +10,13 @@ Agents discover the tools for free, then pay per call (from **$0.001 to $0.05 US
 - **Coinbase x402 v2 / AgentCash**: set `BUYER_PRIVATE_KEY`. Pays in USDC on Base mainnet.
 - **Skyfire (secondary)**: set `SKYFIRE_API_KEY`. Supports `kya` (free preview), `pay` and `kya-pay` tokens. Used when no wallet is set, or when the wallet cannot pay.
 
-> **25 paid tools across 23 `*.rdxdata.xyz` services, plus 1 free discovery tool** (`list_rdx_catalog`). 
+> **26 paid tools across 24 `*.rdxdata.xyz` services, plus 1 free discovery tool** (`list_rdx_catalog`). 
 > Two services expose two tools each: `sandbox` (math + quant) and `macro-fx` (FX rates + conversion).
 
 ## What's new
+
+**2.7.0**: new tool `get_commodity_prices_and_spreads` for the new `commodity.rdxdata.xyz` feed: WTI, Brent, natural
+gas, gold, silver and copper with spreads, US inventories and CFTC fund positioning, $0.01 per call.
 
 **2.6.2**: hosted server fixes.
 * A GET or DELETE on `/mcp` now gets `405` at once. With `mcp` 1.x, a client that opened a GET stream held the
@@ -110,6 +113,7 @@ v1.7.0, 15 December 2026).
 | Tool | Service | Cost (USDC) | What it returns |
 |---|---|---|---|
 | `get_global_coffee_commodities` | `coffee` | $0.01 | Arabica, Robusta, Vietnam farmgate (VND/kg) |
+| `get_commodity_prices_and_spreads` | `commodity` | $0.01 | WTI, Brent, natural gas, gold, silver, copper: live and official prices, spreads, US inventories, fund positioning |
 | `get_travel_flash_deals` | `travel` | $0.05 | Flight error fares and hotel discounts |
 
 `calculate_quant_finance_model` takes `calc_type` and a `params` object. Inputs ending in `_pct` are percentages (`12` means 12%); option `risk_free_rate` and `volatility` are decimals (`0.05` means 5%). A missing or misnamed input is answered with a validation error that names it.
@@ -292,7 +296,7 @@ Every call is priced in USDC. There is no subscription.
 | $0.001 (free with Skyfire KYA) | `get_crypto_market_pulse` |
 | $0.002 | `evaluate_math_or_quant_expression`, `calculate_quant_finance_model` |
 | $0.005 | `extract_clean_web_markdown`, `audit_package_dependency`, `audit_domain_trust_and_ssl`, `get_global_fx_and_macro_rates`, `convert_fiat_currency_pair` |
-| $0.01 | `parse_remote_pdf_document`, `verify_citation_or_url`, `check_product_price_and_stock`, `score_web3_wallet_intelligence`, `get_cross_chain_gas_and_mev_oracle`, `get_llm_cost_routing_recommendations`, `get_global_coffee_commodities` |
+| $0.01 | `parse_remote_pdf_document`, `verify_citation_or_url`, `check_product_price_and_stock`, `score_web3_wallet_intelligence`, `get_cross_chain_gas_and_mev_oracle`, `get_llm_cost_routing_recommendations`, `get_global_coffee_commodities`, `get_commodity_prices_and_spreads` |
 | $0.02 | `audit_smart_contract_security`, `get_depin_gpu_compute_prices`, `get_expired_domains_alpha` |
 | $0.03 | `get_social_sentiment_velocity`, `get_web3_grants_and_airdrop_alpha` |
 | $0.05 | `get_prediction_market_arbitrage`, `get_rwa_premium_analytics`, `get_dex_stablecoin_arbitrage`, `get_travel_flash_deals`, `get_funding_rate_arbitrage` |
@@ -381,7 +385,7 @@ Layout:
 src/rdx_data_mcp/
   catalog.py   endpoints, prices, categories (single source of truth)
   payment.py   Skyfire + x402 payment client
-  server.py    MCP server and the 26 tools
+  server.py    MCP server and the 27 tools
 tests/         payment-flow and tool-mapping tests (no network needed)
 ```
 
