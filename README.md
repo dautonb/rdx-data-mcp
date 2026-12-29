@@ -10,7 +10,7 @@ Agents discover the tools for free, then pay per call (from **$0.001 to $0.05 US
 - **Coinbase x402 v2 / AgentCash**: set `BUYER_PRIVATE_KEY`. Pays in USDC on Base mainnet.
 - **Skyfire (secondary)**: set `SKYFIRE_API_KEY`. Supports `kya` (free preview), `pay` and `kya-pay` tokens. Used when no wallet is set, or when the wallet cannot pay.
 
-> **25 paid tools across 23 `*.rdxdata.xyz` services, plus 1 free discovery tool** (`list_rdx_catalog`).
+> **25 paid tools across 23 `*.rdxdata.xyz` services, plus 1 free discovery tool** (`list_rdx_catalog`). 
 > Two services expose two tools each: `sandbox` (math + quant) and `macro-fx` (FX rates + conversion).
 
 ## What's new
