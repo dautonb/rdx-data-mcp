@@ -90,6 +90,32 @@ def test_paid_tool_without_key_is_refused_before_any_call(seen: list) -> None:
     assert seen == []  # the operator's own key and wallet were not used
 
 
+def test_missing_key_answer_points_to_the_key_page(seen: list) -> None:
+    async def go() -> tuple[dict, dict]:
+        async with _client() as c:
+            refused = _tool_json(await _post(c, "tools/call", {"name": "get_crypto_market_pulse", "arguments": {}}))
+            return refused, (await c.get("/health")).json()
+
+    refused, health = run(go())
+    assert "https://rdxdata.xyz/keys" in refused["how_to_get"]
+    assert "https://rdxdata.xyz/keys" in health["auth"]["get_a_key"]
+
+
+@pytest.mark.parametrize("method", ["GET", "HEAD", "DELETE", "PUT"])
+def test_only_post_reaches_the_mcp_session(seen: list, method: str) -> None:
+    """A GET stream must not stay open: this server is stateless and has nothing to send on it."""
+
+    async def go() -> Any:
+        async with _client() as c:
+            return await asyncio.wait_for(
+                c.request(method, "/mcp", headers={"accept": "text/event-stream", "x-api-key": KEY}), timeout=5
+            )
+
+    response = run(go())
+    assert response.status_code == 405
+    assert "POST" in response.headers["allow"]
+
+
 def test_malformed_key_gets_401(seen: list) -> None:
     async def go() -> Any:
         async with _client() as c:

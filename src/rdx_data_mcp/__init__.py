@@ -1,5 +1,5 @@
 """rdx-data-mcp: MCP server for the RDX Data Network (rdxdata.xyz)."""
 
-__version__ = "2.6.1"
+__version__ = "2.6.2"
 
 __all__ = ["__version__"]
