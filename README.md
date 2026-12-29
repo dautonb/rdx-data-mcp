@@ -15,6 +15,12 @@ Agents discover the tools for free, then pay per call (from **$0.001 to $0.05 US
 
 ## What's new
 
+**2.6.2**: hosted server fixes.
+* A GET or DELETE on `/mcp` now gets `405` at once. With `mcp` 1.x, a client that opened a GET stream held the
+  connection until the host's time limit, although a stateless server has nothing to send on it.
+* `api_key_required` and `/health` now point to [rdxdata.xyz/keys](https://rdxdata.xyz/keys), where a prepaid key is
+  sold without an account.
+
 **2.6.1**: released through GitHub Actions Trusted Publishing, so the PyPI release carries verified provenance again. No code changes from 2.6.0.
 
 **2.6.0**: **hosted server** at `https://mcp.rdxdata.xyz/mcp` (Streamable HTTP) for clients that connect to a URL:
@@ -252,7 +258,7 @@ server's `env` in your host's settings, as in the examples above.
 
 `https://mcp.rdxdata.xyz/mcp` serves the same tools over Streamable HTTP (stateless, JSON responses).
 
-* **Auth:** send your prepaid RDX API key on every request as `X-API-Key: rdx_live_...` or
+* **Auth:** buy a prepaid key at [rdxdata.xyz/keys](https://rdxdata.xyz/keys), then send it on every request as `X-API-Key: rdx_live_...` or
   `Authorization: Bearer rdx_live_...`. Each call takes its price from that key's credit, and errors are never
   charged. Without a key, `tools/list` and the free `list_rdx_catalog` still work, and paid tools answer
   `api_key_required` without calling anything.

@@ -1,2 +1,2 @@
-rdx-data-mcp==2.6.1
+rdx-data-mcp==2.6.2
 mcp>=1.25,<2

@@ -77,7 +77,7 @@ def info() -> dict[str, Any]:
             "header": "X-API-Key: rdx_live_...",
             "alt_header": "Authorization: Bearer rdx_live_...",
             "notes": "Your prepaid RDX API key pays each call. Without it only tools/list and list_rdx_catalog work.",
-            "get_a_key": "https://rdxdata.xyz (inquiry form, path: Prepaid API key)",
+            "get_a_key": "https://rdxdata.xyz/keys (pay with USDC on Base; the key appears right away)",
         },
         "tools": 1 + len(TOOLS),
         "price_range_usdc": build_catalog()["price_range_usdc_per_call"],
@@ -155,6 +155,14 @@ async def app(scope: Scope, receive: Receive, send: Send) -> None:
         return
     if path != MCP_PATH:
         await _json(send, 404, {"error": "not_found", "message": f"The MCP endpoint is {MCP_PATH}."})
+        return
+    if method != "POST":
+        # Stateless server: there is no session to stream to or delete. With mcp 1.x a GET that accepts
+        # text/event-stream would otherwise stay open, sending nothing, until the host's time limit.
+        # The MCP spec lets a server without a GET stream answer 405.
+        await _json(
+            send, 405, {"error": "use_post", "message": "Send MCP messages with POST."}, [(b"allow", b"POST, OPTIONS")]
+        )
         return
 
     key = presented_key(_headers(scope))

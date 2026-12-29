@@ -453,7 +453,7 @@ async def call_rdx_endpoint(
             "api_key_required",
             "This hosted RDX server pays only with your own prepaid RDX API key. Send it with every request as "
             "the header 'X-API-Key: rdx_live_...' (or 'Authorization: Bearer rdx_live_...'). Nothing was charged.",
-            how_to_get="Request a key at https://rdxdata.xyz (inquiry form, path: Prepaid API key), or run the "
+            how_to_get="Buy a key at https://rdxdata.xyz/keys (USDC on Base; the key appears right away), or run the "
             "local server (uvx rdx-data-mcp) to pay per call from your own Base wallet or Skyfire key.",
         )
 
