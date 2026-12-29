@@ -1,4 +1,4 @@
-"""RDX Data Network MCP server: one free catalog tool plus 25 pay-per-call data tools.
+"""RDX Data Network MCP server: one free catalog tool plus 26 pay-per-call data tools.
 
 Every paid tool is a thin, validated wrapper around ``call_rdx_endpoint`` which
 settles the micro-payment under the hood (x402 on Base first, with Skyfire as the secondary rail).
@@ -642,6 +642,34 @@ async def get_global_coffee_commodities(region: str = "global") -> dict[str, Any
     return await _invoke(
         "get_global_coffee_commodities", variant="vietnam" if key == "vietnam" else None
     )
+
+
+COMMODITY_GROUPS = {"energy": ("WTI", "BRENT", "NATGAS"), "metals": ("GOLD", "SILVER", "COPPER")}
+
+
+@mcp.tool()
+async def get_commodity_prices_and_spreads(symbols: str = "", group: str = "") -> dict[str, Any]:
+    """Get energy and metals prices: WTI, Brent, natural gas, gold, silver and copper, with spreads, US inventories and CFTC fund positioning.
+
+    Each commodity has the live price of its perpetual contract (24/7, neither a spot nor a settlement price) next to
+    the latest official EIA spot price (WTI, BRENT, NATGAS). Spreads: Brent-WTI, 3-2-1 crack, gold/silver ratio; a
+    spread needs all its legs, so leave both inputs empty to get every one.
+    Cost: $0.01 USDC per call.
+    Freshness: live prices are normally under a minute old; EIA and CFTC figures are published days later. Every figure has its own as_of.
+    Inputs: symbols (optional) - comma-separated from WTI, BRENT, NATGAS, GOLD, SILVER, COPPER; group (optional) - 'energy' or 'metals'. Use one of the two.
+    """
+    known = [symbol for members in COMMODITY_GROUPS.values() for symbol in members]
+    selected = list(dict.fromkeys(part.strip().upper() for part in _text(symbols).split(",") if part.strip()))
+    for symbol in selected:
+        if symbol not in known:
+            return _invalid("symbols", f"unknown symbol {symbol[:20]!r}; use any of {', '.join(known)}")
+    key = _text(group).lower()
+    if key and key not in COMMODITY_GROUPS:
+        return _invalid("group", "must be 'energy' or 'metals'")
+    if key and selected:
+        return _invalid("group", "use symbols or group, not both")
+    params = {"symbols": ",".join(selected)} if selected else {"group": key} if key else None
+    return await _invoke("get_commodity_prices_and_spreads", params=params)
 
 
 @mcp.tool()

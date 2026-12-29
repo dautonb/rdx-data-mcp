@@ -141,6 +141,23 @@ CASES = [
         None,
         None,
     ),
+    ("get_commodity_prices_and_spreads", {}, u("commodity", "/v1/commodity/prices"), "GET", None, None),
+    (
+        "get_commodity_prices_and_spreads",
+        {"symbols": " wti, brent,WTI "},
+        u("commodity", "/v1/commodity/prices"),
+        "GET",
+        {"symbols": "WTI,BRENT"},
+        None,
+    ),
+    (
+        "get_commodity_prices_and_spreads",
+        {"group": "Metals"},
+        u("commodity", "/v1/commodity/prices"),
+        "GET",
+        {"group": "metals"},
+        None,
+    ),
     ("get_global_coffee_commodities", {}, u("coffee", "/v1/coffee/global"), "GET", None, None),
     (
         "get_global_coffee_commodities",
@@ -375,7 +392,7 @@ def registered_tool_names():
 def test_registers_catalog_tool_plus_every_paid_tool():
     names = registered_tool_names()
     assert names == {tool.name for tool in TOOLS} | {"list_rdx_catalog"}
-    assert len(names) == 26
+    assert len(names) == 27
 
 
 def test_cases_cover_every_paid_tool():
@@ -425,6 +442,9 @@ INVALID = [
     ("get_funding_rate_arbitrage", {"watchlist": 21}),
     ("get_funding_rate_arbitrage", {"include": "everything"}),
     ("get_global_coffee_commodities", {"region": "brazil"}),
+    ("get_commodity_prices_and_spreads", {"symbols": "WTI,PLUTONIUM"}),
+    ("get_commodity_prices_and_spreads", {"group": "grains"}),
+    ("get_commodity_prices_and_spreads", {"symbols": "WTI", "group": "energy"}),
     ("audit_package_dependency", {"ecosystem": "nope"}),
     ("audit_package_dependency", {"package": "bad name; rm -rf"}),
     ("evaluate_math_or_quant_expression", {"expression": ""}),
@@ -467,10 +487,10 @@ def test_catalog_tool_is_free_and_complete(monkeypatch):
     monkeypatch.delenv("BUYER_PRIVATE_KEY", raising=False)
     catalog = asyncio.run(server.list_rdx_catalog())
 
-    assert catalog["tool_count"] == 25
-    assert catalog["service_count"] == 23
+    assert catalog["tool_count"] == 26
+    assert catalog["service_count"] == 24
     assert [group["name"] for group in catalog["categories"]] == list(CATEGORIES)
-    assert sum(len(group["tools"]) for group in catalog["categories"]) == 25
+    assert sum(len(group["tools"]) for group in catalog["categories"]) == 26
     assert all(group["tools"] for group in catalog["categories"])
     assert catalog["payment_configured"]["skyfire_configured"] is False
     assert catalog["payment_configured"]["x402_base_usdc_configured"] is False
@@ -478,9 +498,9 @@ def test_catalog_tool_is_free_and_complete(monkeypatch):
 
 
 def test_catalog_is_internally_consistent():
-    assert len(TOOLS) == len(BY_NAME) == 25
-    assert service_count() == 23
-    assert build_catalog()["tool_count"] == 25
+    assert len(TOOLS) == len(BY_NAME) == 26
+    assert service_count() == 24
+    assert build_catalog()["tool_count"] == 26
     for tool in TOOLS:
         assert tool.category in CATEGORIES
         assert tool.url.startswith("https://") and tool.host.endswith(".rdxdata.xyz")
@@ -499,7 +519,7 @@ def test_every_docstring_states_cost_freshness_and_inputs():
 def test_package_version_matches_pyproject():
     pyproject = Path(__file__).resolve().parents[1] / "pyproject.toml"
     match = re.search(r'^version = "([^"]+)"', pyproject.read_text(), re.MULTILINE)
-    assert match and match.group(1) == __version__ == "2.6.2"
+    assert match and match.group(1) == __version__ == "2.7.0"
 
 
 def test_registry_metadata_matches_the_package():
@@ -557,6 +577,7 @@ def test_new_services_have_the_expected_endpoints_and_prices():
         "convert_fiat_currency_pair": ("macro-fx", "/v1/macro/convert", "0.005"),
         "audit_domain_trust_and_ssl": ("domain-trust", "/v1/domain/trust", "0.005"),
         "parse_remote_pdf_document": ("doc-parse", "/v1/doc/parse-pdf", "0.01"),
+        "get_commodity_prices_and_spreads": ("commodity", "/v1/commodity/prices", "0.01"),
     }
     for name, (service, path, price) in expected.items():
         tool = BY_NAME[name]
