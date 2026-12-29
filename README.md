@@ -8,7 +8,7 @@ Agents discover the tools for free, then pay per call (from **$0.001 to $0.05 US
 
 - **RDX API key (prepaid credit)**: set `RDX_API_KEY` (`rdx_live_...`). No wallet, nothing signed per call; meant for AI-agent tool platforms (Composio, Arcade.dev, LangChain tools) and teams that prefer a key. Tried first; services that do not take keys yet fall through to the rails below.
 - **Coinbase x402 v2 / AgentCash**: set `BUYER_PRIVATE_KEY`. Pays in USDC on Base mainnet.
-- **Skyfire (secondary)**: set `SKYFIRE_API_KEY`. Supports `kya` (free preview), `pay` and `kya-pay` tokens. Used when no wallet is set, or when the wallet cannot pay.
+- **Skyfire (secondary)**: set `SKYFIRE_API_KEY`. Supports `kya` (free preview), `pay` and `kya-pay` tokens. Used when no wallet is set, or when the wallet cannot pay. 
 
 > **26 paid tools across 24 `*.rdxdata.xyz` services, plus 1 free discovery tool** (`list_rdx_catalog`). 
 > Two services expose two tools each: `sandbox` (math + quant) and `macro-fx` (FX rates + conversion).
