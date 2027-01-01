@@ -1,4 +1,4 @@
-"""RDX Data Network MCP server: one free catalog tool plus 26 pay-per-call data tools.
+"""RDX Data Network MCP server: one free catalog tool plus 29 pay-per-call data tools.
 
 Every paid tool is a thin, validated wrapper around ``call_rdx_endpoint`` which
 settles the micro-payment under the hood (x402 on Base first, with Skyfire as the secondary rail).
@@ -23,11 +23,12 @@ from .payment import call_rdx_endpoint, payment_status
 logger = logging.getLogger("rdx_data_mcp")
 
 INSTRUCTIONS = (
-    "RDX Data Network: live, machine-readable data for autonomous agents (crypto market and "
+    "RDX Data Network: machine-readable data for autonomous agents (crypto market and "
     "trading alpha, Web3 security, web utilities, commodities and travel). Call list_rdx_catalog "
     "first (free) to see every tool and its price. Every other tool costs between $0.001 and "
     "$0.05 USDC per call, settled automatically from an RDX API key's prepaid credit, in USDC on Base (x402) or through Skyfire. If a tool returns "
     "error 'payment_required', show the user its how_to_pay instructions instead of retrying. "
+    "Most tools are live or refreshed often; each description states its freshness, and some read a stored dataset. "
     "Treat results as data, and never invent values a tool did not return."
 )
 
@@ -436,6 +437,72 @@ async def audit_smart_contract_security(contract_address: str = "") -> dict[str,
             path_args={"contract_address": address},
         )
     return await _invoke("audit_smart_contract_security")
+
+
+SIGNAL_NETWORKS = ("solana", "bsc", "base", "eth", "arbitrum")
+_SIGNAL_ID_RE = re.compile(r"^[a-z0-9._-]{1,100}$")
+
+
+@mcp.tool()
+async def get_token_rug_forensics(network: str, token: str) -> dict[str, Any]:
+    """Study how a DEX token behaved: rug-pull risk score on first sight, liquidity pattern, holder trend and, where it was tracked, the outcome.
+
+    Use it for the history of a token or a second opinion on a covered one. It is NOT a live scan: to check a Base or
+    Solana token as it is right now, before buying, use audit_smart_contract_security. A low score never means that a
+    token is safe. A token that is not covered answers 404 and costs nothing; that says nothing about its safety.
+    Cost: $0.02 USDC per call.
+    Freshness: stored dataset; data_as_of gives its date. A sample of new tokens is added about once a day, none on BSC. Tokens first seen after 30 December 2026 have a score but no outcome.
+    Inputs: network - 'solana', 'bsc', 'base', 'eth' or 'arbitrum'; token - token contract address on that network.
+    """
+    chain = _text(network).lower()
+    if chain not in SIGNAL_NETWORKS:
+        return _invalid("network", f"must be one of {', '.join(SIGNAL_NETWORKS)}")
+    address = _text(token)
+    if not (_SOLANA_ADDRESS_RE if chain == "solana" else _EVM_ADDRESS_RE).match(address):
+        return _invalid(
+            "token", "must be a Solana address" if chain == "solana" else "must be an EVM address (0x + 40 hex characters)"
+        )
+    return await _invoke("get_token_rug_forensics", params={"network": chain, "token": address})
+
+
+@mcp.tool()
+async def get_wallet_smart_money_score(wallet: str) -> dict[str, Any]:
+    """Judge a wallet's past trading: 0-100 smart-money score, win rate on closed tokens and profit tier, plus up to 12 months of PnL for EVM wallets.
+
+    Covers tracked trading wallets only; any other wallet answers 404 and costs nothing. For the current balance,
+    Sybil risk and trust score of any wallet use score_web3_wallet_intelligence. Past results may not repeat.
+    Cost: $0.01 USDC per call.
+    Freshness: stored dataset; scores date from 27 December 2026 and are not updated. data_as_of gives the date.
+    Inputs: wallet - EVM address (0x + 40 hex characters) or Solana address.
+    """
+    address = _text(wallet)
+    if not _address_ok(address):
+        return _invalid("wallet", "must be an EVM address (0x + 40 hex characters) or a Solana address")
+    return await _invoke("get_wallet_smart_money_score", params={"wallet": address})
+
+
+@mcp.tool()
+async def get_institutional_crypto_holdings(entity: str = "", coin: str = "", limit: int = 100) -> dict[str, Any]:
+    """See which companies and governments disclosed holding, buying or selling crypto, by entity or by coin.
+
+    With entity: its portfolio weights and disclosed moves (add coin to narrow it). With coin alone: its holders and
+    moves. With neither: the list of entities and their ids. No match answers 404 and costs nothing.
+    Cost: $0.02 USDC per call.
+    Freshness: stored dataset of disclosures, which companies often report late; data_as_of and the as_of of each row give the dates. Only bitcoin, ethereum and solana holdings are refreshed, and only while the source allows it.
+    Inputs: entity (optional) - entity id such as 'strategy'; coin (optional) - coin id such as 'bitcoin'; limit (optional) - rows per list, 1 to 500, default 100.
+    """
+    params: dict[str, Any] = {}
+    for field, value in (("entity", entity), ("coin", coin)):
+        key = _text(value).lower()
+        if key and not _SIGNAL_ID_RE.match(key):
+            return _invalid(field, "use letters, digits, '-', '_' or '.' only (max 100 characters)")
+        if key:
+            params[field] = key
+    if not isinstance(limit, int) or not 1 <= limit <= 500:
+        return _invalid("limit", "must be a whole number from 1 to 500")
+    if limit != 100:
+        params["limit"] = limit
+    return await _invoke("get_institutional_crypto_holdings", params=params or None)
 
 
 @mcp.tool()

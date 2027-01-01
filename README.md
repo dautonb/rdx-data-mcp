@@ -2,7 +2,7 @@
 
 <!-- mcp-name: io.github.dautonb/rdx-data-mcp -->
 
-An [MCP](https://modelcontextprotocol.io) server that gives autonomous AI agents (Claude Code, Claude Desktop, Cursor, Windsurf, OpenAI Agents) one tool gateway to the **RDX Data Network** at [rdxdata.xyz](https://rdxdata.xyz): live crypto and macro data, Web3 security, web utilities, commodities and travel.
+An [MCP](https://modelcontextprotocol.io) server that gives autonomous AI agents (Claude Code, Claude Desktop, Cursor, Windsurf, OpenAI Agents) one tool gateway to the **RDX Data Network** at [rdxdata.xyz](https://rdxdata.xyz): crypto and macro data, Web3 security, web utilities, commodities and travel.
 
 Agents discover the tools for free, then pay per call (from **$0.001 to $0.05 USDC**) with no human in the loop. Payment is settled under the hood through either rail:
 
@@ -10,10 +10,16 @@ Agents discover the tools for free, then pay per call (from **$0.001 to $0.05 US
 - **Coinbase x402 v2 / AgentCash**: set `BUYER_PRIVATE_KEY`. Pays in USDC on Base mainnet.
 - **Skyfire (secondary)**: set `SKYFIRE_API_KEY`. Supports `kya` (free preview), `pay` and `kya-pay` tokens. Used when no wallet is set, or when the wallet cannot pay. 
 
-> **26 paid tools across 24 `*.rdxdata.xyz` services, plus 1 free discovery tool** (`list_rdx_catalog`). 
-> Two services expose two tools each: `sandbox` (math + quant) and `macro-fx` (FX rates + conversion).
+> **29 paid tools across 25 `*.rdxdata.xyz` services, plus 1 free discovery tool** (`list_rdx_catalog`). 
+> `signals` exposes three tools (token forensics, wallet scores, institutional holdings); `sandbox` (math + quant) and `macro-fx` (FX rates + conversion) two each.
 
 ## What's new
+
+**2.8.0**: three tools for the new `signals.rdxdata.xyz` feed: `get_token_rug_forensics` ($0.02),
+`get_wallet_smart_money_score` ($0.01) and `get_institutional_crypto_holdings` ($0.02).
+* They read a **stored dataset, not a live feed**: every answer carries `data_as_of`. Wallet scores date from 27 December
+  2026; new tokens are added about once a day, as a sample.
+* To check a Base or Solana token as it is right now, use `audit_smart_contract_security`.
 
 **2.7.0**: new tool `get_commodity_prices_and_spreads` for the new `commodity.rdxdata.xyz` feed: WTI, Brent, natural
 gas, gold, silver and copper with spreads, US inventories and CFTC fund positioning, $0.01 per call.
@@ -92,6 +98,9 @@ v1.7.0, 15 December 2026).
 | `score_web3_wallet_intelligence` | `wallet-intel` | $0.01 | Base/ETH balance, tx history, Sybil and persona trust score |
 | `get_cross_chain_gas_and_mev_oracle` | `gas` | $0.01 | Base, Arbitrum, Optimism, Solana, ETH gas and MEV risk |
 | `audit_smart_contract_security` | `security` | $0.02 | Base/Solana honeypot and rug-pull scanner |
+| `get_token_rug_forensics` | `signals` | $0.02 | Stored dataset: rug-pull risk score, liquidity pattern, holder trend and observed outcome of a DEX token |
+| `get_wallet_smart_money_score` | `signals` | $0.01 | Stored dataset (27 December 2026): smart-money score, win rate, profit tier, monthly PnL of a tracked wallet |
+| `get_institutional_crypto_holdings` | `signals` | $0.02 | Stored dataset: disclosed crypto holdings, buys and sells of companies and governments |
 | `get_depin_gpu_compute_prices` | `compute` | $0.02 | H100, A100, RTX 4090 prices across io.net, Akash, Render |
 
 ### AI & Web Utilities
@@ -296,8 +305,8 @@ Every call is priced in USDC. There is no subscription.
 | $0.001 (free with Skyfire KYA) | `get_crypto_market_pulse` |
 | $0.002 | `evaluate_math_or_quant_expression`, `calculate_quant_finance_model` |
 | $0.005 | `extract_clean_web_markdown`, `audit_package_dependency`, `audit_domain_trust_and_ssl`, `get_global_fx_and_macro_rates`, `convert_fiat_currency_pair` |
-| $0.01 | `parse_remote_pdf_document`, `verify_citation_or_url`, `check_product_price_and_stock`, `score_web3_wallet_intelligence`, `get_cross_chain_gas_and_mev_oracle`, `get_llm_cost_routing_recommendations`, `get_global_coffee_commodities`, `get_commodity_prices_and_spreads` |
-| $0.02 | `audit_smart_contract_security`, `get_depin_gpu_compute_prices`, `get_expired_domains_alpha` |
+| $0.01 | `parse_remote_pdf_document`, `verify_citation_or_url`, `check_product_price_and_stock`, `score_web3_wallet_intelligence`, `get_cross_chain_gas_and_mev_oracle`, `get_llm_cost_routing_recommendations`, `get_global_coffee_commodities`, `get_commodity_prices_and_spreads`, `get_wallet_smart_money_score` |
+| $0.02 | `audit_smart_contract_security`, `get_token_rug_forensics`, `get_institutional_crypto_holdings`, `get_depin_gpu_compute_prices`, `get_expired_domains_alpha` |
 | $0.03 | `get_social_sentiment_velocity`, `get_web3_grants_and_airdrop_alpha` |
 | $0.05 | `get_prediction_market_arbitrage`, `get_rwa_premium_analytics`, `get_dex_stablecoin_arbitrage`, `get_travel_flash_deals`, `get_funding_rate_arbitrage` |
 
@@ -385,7 +394,7 @@ Layout:
 src/rdx_data_mcp/
   catalog.py   endpoints, prices, categories (single source of truth)
   payment.py   Skyfire + x402 payment client
-  server.py    MCP server and the 27 tools
+  server.py    MCP server and the 30 tools
 tests/         payment-flow and tool-mapping tests (no network needed)
 ```
 

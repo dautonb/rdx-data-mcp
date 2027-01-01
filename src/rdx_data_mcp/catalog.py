@@ -241,6 +241,46 @@ TOOLS: tuple[RdxTool, ...] = (
         variants=(("contract_address", "when `contract_address` is provided", "/v1/security/token/{contract_address}"),),
     ),
     RdxTool(
+        name="get_token_rug_forensics",
+        category=WEB3,
+        service="signals",
+        path="/v1/risk/token-forensics",
+        price_usdc=_P("0.02"),
+        summary=(
+            "Rug-pull risk score of a DEX token on first sight, what was later observed in its pools, liquidity "
+            "pattern and holder trend, from a stored dataset."
+        ),
+        freshness=(
+            "Stored dataset, not a live scan: a sample of new tokens is added about once a day (none on BSC), and "
+            "tokens first seen after 30 December 2026 have a score but no outcome. Read data_as_of. For a current "
+            "scan of a Base or Solana token use audit_smart_contract_security."
+        ),
+        inputs="network: 'solana', 'bsc', 'base', 'eth' or 'arbitrum'; token: token contract address",
+    ),
+    RdxTool(
+        name="get_wallet_smart_money_score",
+        category=WEB3,
+        service="signals",
+        path="/v1/wallets/smart-money-score",
+        price_usdc=_P("0.01"),
+        summary="0-100 smart-money score, win rate and profit tier of a tracked trading wallet; monthly PnL history for EVM wallets.",
+        freshness="Stored dataset: scores date from 27 December 2026 and are not updated. Read data_as_of.",
+        inputs="wallet: EVM (0x...) or Solana wallet address",
+    ),
+    RdxTool(
+        name="get_institutional_crypto_holdings",
+        category=WEB3,
+        service="signals",
+        path="/v1/treasury/institutional-holdings",
+        price_usdc=_P("0.02"),
+        summary="Crypto that companies and governments disclosed: portfolio weights and buys and sells, by entity or by coin.",
+        freshness=(
+            "Stored dataset of disclosures, often reported late. Only bitcoin, ethereum and solana holdings are "
+            "refreshed, and only while the source allows it. Read data_as_of and the as_of of each row."
+        ),
+        inputs="entity (optional): entity id such as 'strategy'; coin (optional): coin id such as 'bitcoin'; limit (optional): 1-500, default 100",
+    ),
+    RdxTool(
         name="get_depin_gpu_compute_prices",
         category=WEB3,
         service="compute",

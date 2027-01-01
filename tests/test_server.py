@@ -158,6 +158,32 @@ CASES = [
         {"group": "metals"},
         None,
     ),
+    (
+        "get_token_rug_forensics",
+        {"network": " Base ", "token": EVM},
+        u("signals", "/v1/risk/token-forensics"),
+        "GET",
+        {"network": "base", "token": EVM},
+        None,
+    ),
+    (
+        "get_token_rug_forensics",
+        {"network": "solana", "token": SOLANA},
+        u("signals", "/v1/risk/token-forensics"),
+        "GET",
+        {"network": "solana", "token": SOLANA},
+        None,
+    ),
+    ("get_wallet_smart_money_score", {"wallet": EVM}, u("signals", "/v1/wallets/smart-money-score"), "GET", {"wallet": EVM}, None),
+    ("get_institutional_crypto_holdings", {}, u("signals", "/v1/treasury/institutional-holdings"), "GET", None, None),
+    (
+        "get_institutional_crypto_holdings",
+        {"entity": "Strategy", "coin": "bitcoin", "limit": 20},
+        u("signals", "/v1/treasury/institutional-holdings"),
+        "GET",
+        {"entity": "strategy", "coin": "bitcoin", "limit": 20},
+        None,
+    ),
     ("get_global_coffee_commodities", {}, u("coffee", "/v1/coffee/global"), "GET", None, None),
     (
         "get_global_coffee_commodities",
@@ -392,7 +418,7 @@ def registered_tool_names():
 def test_registers_catalog_tool_plus_every_paid_tool():
     names = registered_tool_names()
     assert names == {tool.name for tool in TOOLS} | {"list_rdx_catalog"}
-    assert len(names) == 27
+    assert len(names) == 30
 
 
 def test_cases_cover_every_paid_tool():
@@ -445,6 +471,13 @@ INVALID = [
     ("get_commodity_prices_and_spreads", {"symbols": "WTI,PLUTONIUM"}),
     ("get_commodity_prices_and_spreads", {"group": "grains"}),
     ("get_commodity_prices_and_spreads", {"symbols": "WTI", "group": "energy"}),
+    ("get_token_rug_forensics", {"network": "tron", "token": EVM}),
+    ("get_token_rug_forensics", {"network": "solana", "token": EVM}),
+    ("get_token_rug_forensics", {"network": "base", "token": SOLANA}),
+    ("get_wallet_smart_money_score", {"wallet": "0x123"}),
+    ("get_institutional_crypto_holdings", {"entity": "a b"}),
+    ("get_institutional_crypto_holdings", {"limit": 0}),
+    ("get_institutional_crypto_holdings", {"limit": 501}),
     ("audit_package_dependency", {"ecosystem": "nope"}),
     ("audit_package_dependency", {"package": "bad name; rm -rf"}),
     ("evaluate_math_or_quant_expression", {"expression": ""}),
@@ -487,10 +520,10 @@ def test_catalog_tool_is_free_and_complete(monkeypatch):
     monkeypatch.delenv("BUYER_PRIVATE_KEY", raising=False)
     catalog = asyncio.run(server.list_rdx_catalog())
 
-    assert catalog["tool_count"] == 26
-    assert catalog["service_count"] == 24
+    assert catalog["tool_count"] == 29
+    assert catalog["service_count"] == 25
     assert [group["name"] for group in catalog["categories"]] == list(CATEGORIES)
-    assert sum(len(group["tools"]) for group in catalog["categories"]) == 26
+    assert sum(len(group["tools"]) for group in catalog["categories"]) == 29
     assert all(group["tools"] for group in catalog["categories"])
     assert catalog["payment_configured"]["skyfire_configured"] is False
     assert catalog["payment_configured"]["x402_base_usdc_configured"] is False
@@ -498,9 +531,9 @@ def test_catalog_tool_is_free_and_complete(monkeypatch):
 
 
 def test_catalog_is_internally_consistent():
-    assert len(TOOLS) == len(BY_NAME) == 26
-    assert service_count() == 24
-    assert build_catalog()["tool_count"] == 26
+    assert len(TOOLS) == len(BY_NAME) == 29
+    assert service_count() == 25
+    assert build_catalog()["tool_count"] == 29
     for tool in TOOLS:
         assert tool.category in CATEGORIES
         assert tool.url.startswith("https://") and tool.host.endswith(".rdxdata.xyz")
@@ -519,7 +552,7 @@ def test_every_docstring_states_cost_freshness_and_inputs():
 def test_package_version_matches_pyproject():
     pyproject = Path(__file__).resolve().parents[1] / "pyproject.toml"
     match = re.search(r'^version = "([^"]+)"', pyproject.read_text(), re.MULTILINE)
-    assert match and match.group(1) == __version__ == "2.7.0"
+    assert match and match.group(1) == __version__ == "2.8.0"
 
 
 def test_registry_metadata_matches_the_package():
@@ -578,6 +611,9 @@ def test_new_services_have_the_expected_endpoints_and_prices():
         "audit_domain_trust_and_ssl": ("domain-trust", "/v1/domain/trust", "0.005"),
         "parse_remote_pdf_document": ("doc-parse", "/v1/doc/parse-pdf", "0.01"),
         "get_commodity_prices_and_spreads": ("commodity", "/v1/commodity/prices", "0.01"),
+        "get_token_rug_forensics": ("signals", "/v1/risk/token-forensics", "0.02"),
+        "get_wallet_smart_money_score": ("signals", "/v1/wallets/smart-money-score", "0.01"),
+        "get_institutional_crypto_holdings": ("signals", "/v1/treasury/institutional-holdings", "0.02"),
     }
     for name, (service, path, price) in expected.items():
         tool = BY_NAME[name]
@@ -595,3 +631,10 @@ def test_readme_lists_every_tool_and_service():
     for tool in TOOLS:
         assert f"`{tool.name}`" in readme, tool.name
         assert f"`{tool.service}`" in readme, tool.service
+
+
+def test_signals_tools_say_that_their_data_is_stored():
+    for name in (tool.name for tool in TOOLS if tool.service == "signals"):
+        doc = inspect.getdoc(getattr(server, name))
+        assert "stored dataset" in doc and "data_as_of" in doc and "stored dataset" in BY_NAME[name].freshness.lower(), name
+    assert "audit_smart_contract_security" in inspect.getdoc(server.get_token_rug_forensics)
