@@ -233,12 +233,52 @@ TOOLS: tuple[RdxTool, ...] = (
         path="/v1/security/trending-audits",
         price_usdc=_P("0.02"),
         summary=(
-            "Honeypot and rug-pull scanner for Base and Solana tokens; "
+            "Honeypot and rug-pull scanner for tokens on Ethereum, BNB Chain, Base, Arbitrum, Solana and other major EVM chains; "
             "without an address it returns the trending audits."
         ),
         freshness="Results from the latest scan cycle; see the timestamp in the response.",
         inputs="contract_address (optional): EVM (0x...) or Solana token address",
         variants=(("contract_address", "when `contract_address` is provided", "/v1/security/token/{contract_address}"),),
+    ),
+    RdxTool(
+        name="get_token_rug_forensics",
+        category=WEB3,
+        service="signals",
+        path="/v1/risk/token-forensics",
+        price_usdc=_P("0.02"),
+        summary=(
+            "Rug-pull risk score of a DEX token on first sight, what was later observed in its pools, liquidity "
+            "pattern and holder trend, from a stored dataset."
+        ),
+        freshness=(
+            "Stored dataset, not a live scan: a sample of new tokens is added about once a day (none on BSC), and "
+            "tokens first seen after 30 December 2026 have no observed outcome. risk_score is null for tokens too small or "
+            "short-lived to judge (still charged). Read data_as_of. For a current scan use audit_smart_contract_security."
+        ),
+        inputs="network: 'solana', 'bsc', 'base', 'eth' or 'arbitrum'; token: token contract address",
+    ),
+    RdxTool(
+        name="get_wallet_smart_money_score",
+        category=WEB3,
+        service="signals",
+        path="/v1/wallets/smart-money-score",
+        price_usdc=_P("0.01"),
+        summary="0-100 smart-money score, win rate and profit tier of a tracked trading wallet; monthly PnL history for EVM wallets.",
+        freshness="Stored dataset: scores date from 27 December 2026 and are not updated. Read data_as_of.",
+        inputs="wallet: EVM (0x...) or Solana wallet address",
+    ),
+    RdxTool(
+        name="get_institutional_crypto_holdings",
+        category=WEB3,
+        service="signals",
+        path="/v1/treasury/institutional-holdings",
+        price_usdc=_P("0.02"),
+        summary="Crypto that companies and governments disclosed: portfolio weights and buys and sells, by entity or by coin.",
+        freshness=(
+            "Stored dataset of disclosures, often reported late. Only bitcoin, ethereum and solana holdings are "
+            "refreshed, and only while the source allows it. Read data_as_of and the as_of of each row."
+        ),
+        inputs="entity (optional): entity id such as 'strategy'; coin (optional): coin id such as 'bitcoin'; limit (optional): 1-500, default 100; without entity and coin, 500 lists every entity",
     ),
     RdxTool(
         name="get_depin_gpu_compute_prices",
