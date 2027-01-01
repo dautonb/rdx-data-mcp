@@ -419,7 +419,7 @@ async def get_cross_chain_gas_and_mev_oracle(chain: str = "") -> dict[str, Any]:
 
 @mcp.tool()
 async def audit_smart_contract_security(contract_address: str = "") -> dict[str, Any]:
-    """Scan a Base or Solana token for honeypot and rug-pull risk; with no address, return the trending audits.
+    """Scan a token on Ethereum, BNB Chain, Base, Arbitrum, Solana or another major EVM chain for honeypot and rug-pull risk; with no address, return the trending audits.
 
     Cost: $0.02 USDC per call.
     Freshness: results from the latest scan cycle; check the timestamp in the response.
@@ -447,11 +447,13 @@ _SIGNAL_ID_RE = re.compile(r"^[a-z0-9._-]{1,100}$")
 async def get_token_rug_forensics(network: str, token: str) -> dict[str, Any]:
     """Study how a DEX token behaved: rug-pull risk score on first sight, liquidity pattern, holder trend and, where it was tracked, the outcome.
 
-    Use it for the history of a token or a second opinion on a covered one. It is NOT a live scan: to check a Base or
-    Solana token as it is right now, before buying, use audit_smart_contract_security. A low score never means that a
-    token is safe. A token that is not covered answers 404 and costs nothing; that says nothing about its safety.
+    Use it for the history of a token or a second opinion on a covered one. It is NOT a live scan: to check a
+    token on any of these networks as it is right now, before buying, use audit_smart_contract_security. A low score
+    never means that a token is safe. Many covered tokens were too small or too short-lived to judge: their risk_score
+    is null (risk_tier 'not_scored') and the call is still charged. A token that is not covered answers 404 and costs
+    nothing; that says nothing about its safety.
     Cost: $0.02 USDC per call.
-    Freshness: stored dataset; data_as_of gives its date. A sample of new tokens is added about once a day, none on BSC. Tokens first seen after 30 December 2026 have a score but no outcome.
+    Freshness: stored dataset; data_as_of gives its date. A sample of new tokens is added about once a day, none on BSC. Tokens first seen after 30 December 2026 have no observed outcome.
     Inputs: network - 'solana', 'bsc', 'base', 'eth' or 'arbitrum'; token - token contract address on that network.
     """
     chain = _text(network).lower()
@@ -486,7 +488,7 @@ async def get_institutional_crypto_holdings(entity: str = "", coin: str = "", li
     """See which companies and governments disclosed holding, buying or selling crypto, by entity or by coin.
 
     With entity: its portfolio weights and disclosed moves (add coin to narrow it). With coin alone: its holders and
-    moves. With neither: the list of entities and their ids. No match answers 404 and costs nothing.
+    moves. With neither: entities and their ids, 100 by default; set limit=500 for all of them. No match answers 404 and costs nothing.
     Cost: $0.02 USDC per call.
     Freshness: stored dataset of disclosures, which companies often report late; data_as_of and the as_of of each row give the dates. Only bitcoin, ethereum and solana holdings are refreshed, and only while the source allows it.
     Inputs: entity (optional) - entity id such as 'strategy'; coin (optional) - coin id such as 'bitcoin'; limit (optional) - rows per list, 1 to 500, default 100.

@@ -637,4 +637,13 @@ def test_signals_tools_say_that_their_data_is_stored():
     for name in (tool.name for tool in TOOLS if tool.service == "signals"):
         doc = inspect.getdoc(getattr(server, name))
         assert "stored dataset" in doc and "data_as_of" in doc and "stored dataset" in BY_NAME[name].freshness.lower(), name
-    assert "audit_smart_contract_security" in inspect.getdoc(server.get_token_rug_forensics)
+    forensics = inspect.getdoc(server.get_token_rug_forensics)
+    assert "audit_smart_contract_security" in forensics
+    assert "not_scored" in forensics and "still charged" in forensics  # a paid answer may hold no score
+    assert "limit=500" in inspect.getdoc(server.get_institutional_crypto_holdings)  # the default lists 100 entities
+
+
+def test_the_live_scanner_covers_every_network_of_the_stored_dataset():
+    for text in (inspect.getdoc(server.audit_smart_contract_security), BY_NAME["audit_smart_contract_security"].summary):
+        for chain in ("Ethereum", "BNB Chain", "Base", "Arbitrum", "Solana"):
+            assert chain in text

@@ -233,7 +233,7 @@ TOOLS: tuple[RdxTool, ...] = (
         path="/v1/security/trending-audits",
         price_usdc=_P("0.02"),
         summary=(
-            "Honeypot and rug-pull scanner for Base and Solana tokens; "
+            "Honeypot and rug-pull scanner for tokens on Ethereum, BNB Chain, Base, Arbitrum, Solana and other major EVM chains; "
             "without an address it returns the trending audits."
         ),
         freshness="Results from the latest scan cycle; see the timestamp in the response.",
@@ -252,8 +252,8 @@ TOOLS: tuple[RdxTool, ...] = (
         ),
         freshness=(
             "Stored dataset, not a live scan: a sample of new tokens is added about once a day (none on BSC), and "
-            "tokens first seen after 30 December 2026 have a score but no outcome. Read data_as_of. For a current "
-            "scan of a Base or Solana token use audit_smart_contract_security."
+            "tokens first seen after 30 December 2026 have no observed outcome. risk_score is null for tokens too small or "
+            "short-lived to judge (still charged). Read data_as_of. For a current scan use audit_smart_contract_security."
         ),
         inputs="network: 'solana', 'bsc', 'base', 'eth' or 'arbitrum'; token: token contract address",
     ),
@@ -278,7 +278,7 @@ TOOLS: tuple[RdxTool, ...] = (
             "Stored dataset of disclosures, often reported late. Only bitcoin, ethereum and solana holdings are "
             "refreshed, and only while the source allows it. Read data_as_of and the as_of of each row."
         ),
-        inputs="entity (optional): entity id such as 'strategy'; coin (optional): coin id such as 'bitcoin'; limit (optional): 1-500, default 100",
+        inputs="entity (optional): entity id such as 'strategy'; coin (optional): coin id such as 'bitcoin'; limit (optional): 1-500, default 100; without entity and coin, 500 lists every entity",
     ),
     RdxTool(
         name="get_depin_gpu_compute_prices",

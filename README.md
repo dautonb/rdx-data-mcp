@@ -19,7 +19,9 @@ Agents discover the tools for free, then pay per call (from **$0.001 to $0.05 US
 `get_wallet_smart_money_score` ($0.01) and `get_institutional_crypto_holdings` ($0.02).
 * They read a **stored dataset, not a live feed**: every answer carries `data_as_of`. Wallet scores date from 27 December
   2026; new tokens are added about once a day, as a sample.
-* To check a Base or Solana token as it is right now, use `audit_smart_contract_security`.
+* Many tokens were too small or too short-lived to judge: their `risk_score` is null, and the call is still charged.
+* To check a token as it is right now, use `audit_smart_contract_security`. Its description now names the chains it
+  covers: Ethereum, BNB Chain, Base, Arbitrum, Solana and other major EVM chains, not only Base and Solana.
 
 **2.7.0**: new tool `get_commodity_prices_and_spreads` for the new `commodity.rdxdata.xyz` feed: WTI, Brent, natural
 gas, gold, silver and copper with spreads, US inventories and CFTC fund positioning, $0.01 per call.
@@ -97,7 +99,7 @@ v1.7.0, 15 December 2026).
 |---|---|---|---|
 | `score_web3_wallet_intelligence` | `wallet-intel` | $0.01 | Base/ETH balance, tx history, Sybil and persona trust score |
 | `get_cross_chain_gas_and_mev_oracle` | `gas` | $0.01 | Base, Arbitrum, Optimism, Solana, ETH gas and MEV risk |
-| `audit_smart_contract_security` | `security` | $0.02 | Base/Solana honeypot and rug-pull scanner |
+| `audit_smart_contract_security` | `security` | $0.02 | Honeypot and rug-pull scanner: Ethereum, BNB Chain, Base, Arbitrum, Solana and other major EVM chains |
 | `get_token_rug_forensics` | `signals` | $0.02 | Stored dataset: rug-pull risk score, liquidity pattern, holder trend and observed outcome of a DEX token |
 | `get_wallet_smart_money_score` | `signals` | $0.01 | Stored dataset (27 December 2026): smart-money score, win rate, profit tier, monthly PnL of a tracked wallet |
 | `get_institutional_crypto_holdings` | `signals` | $0.02 | Stored dataset: disclosed crypto holdings, buys and sells of companies and governments |
